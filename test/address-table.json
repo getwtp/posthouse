@@ -1,0 +1,193 @@
+{
+  "note": "Expected destinations are relay/src/address.mjs blockReason(). Both relays are tested against this table: tests/address.rs for Rust, test/parity.mjs for Node.",
+  "cases": [
+    {
+      "address": "0.0.0.1",
+      "blocked": "this network"
+    },
+    {
+      "address": "10.1.2.3",
+      "blocked": "private"
+    },
+    {
+      "address": "100.64.0.1",
+      "blocked": "shared"
+    },
+    {
+      "address": "100.128.0.1",
+      "blocked": null
+    },
+    {
+      "address": "127.0.0.1",
+      "blocked": "loopback"
+    },
+    {
+      "address": "169.254.1.1",
+      "blocked": "link-local"
+    },
+    {
+      "address": "172.16.0.1",
+      "blocked": "private"
+    },
+    {
+      "address": "172.32.0.1",
+      "blocked": null
+    },
+    {
+      "address": "192.0.0.1",
+      "blocked": "protocol assignments"
+    },
+    {
+      "address": "192.0.2.5",
+      "blocked": "documentation"
+    },
+    {
+      "address": "192.88.99.1",
+      "blocked": "6to4 relay anycast"
+    },
+    {
+      "address": "192.168.1.1",
+      "blocked": "private"
+    },
+    {
+      "address": "198.18.0.1",
+      "blocked": "benchmark"
+    },
+    {
+      "address": "198.51.100.1",
+      "blocked": "documentation"
+    },
+    {
+      "address": "203.0.113.1",
+      "blocked": "documentation"
+    },
+    {
+      "address": "224.0.0.1",
+      "blocked": "multicast"
+    },
+    {
+      "address": "240.0.0.1",
+      "blocked": "reserved"
+    },
+    {
+      "address": "255.255.255.255",
+      "blocked": "reserved"
+    },
+    {
+      "address": "8.8.8.8",
+      "blocked": null
+    },
+    {
+      "address": "93.184.216.34",
+      "blocked": null
+    },
+    {
+      "address": "1.1.1.1",
+      "blocked": null
+    },
+    {
+      "address": "010.0.0.1",
+      "blocked": "unparseable address"
+    },
+    {
+      "address": "256.1.1.1",
+      "blocked": "unparseable address"
+    },
+    {
+      "address": "1.2.3",
+      "blocked": "unparseable address"
+    },
+    {
+      "address": "example.com",
+      "blocked": "unparseable address"
+    },
+    {
+      "address": "",
+      "blocked": "unparseable address"
+    },
+    {
+      "address": "::",
+      "blocked": "unspecified"
+    },
+    {
+      "address": "::1",
+      "blocked": "loopback"
+    },
+    {
+      "address": "::ffff:127.0.0.1",
+      "blocked": "loopback"
+    },
+    {
+      "address": "::ffff:8.8.8.8",
+      "blocked": null
+    },
+    {
+      "address": "::ffff:10.0.0.1",
+      "blocked": "private"
+    },
+    {
+      "address": "::8.8.8.8",
+      "blocked": "deprecated IPv4-compatible"
+    },
+    {
+      "address": "2001:db8::1",
+      "blocked": "documentation"
+    },
+    {
+      "address": "2001:0db8:0:0:0:0:0:1",
+      "blocked": "documentation"
+    },
+    {
+      "address": "2001:2::1",
+      "blocked": "benchmark"
+    },
+    {
+      "address": "2002::1",
+      "blocked": "6to4"
+    },
+    {
+      "address": "3fff::1",
+      "blocked": "documentation"
+    },
+    {
+      "address": "2606:4700::1111",
+      "blocked": null
+    },
+    {
+      "address": "fc00::1",
+      "blocked": "not global unicast"
+    },
+    {
+      "address": "fe80::1",
+      "blocked": "not global unicast"
+    },
+    {
+      "address": "ff02::1",
+      "blocked": "not global unicast"
+    },
+    {
+      "address": "64:ff9b::1",
+      "blocked": "not global unicast"
+    },
+    {
+      "address": "100::1",
+      "blocked": "not global unicast"
+    },
+    {
+      "address": "::ffff:0:1",
+      "blocked": "this network"
+    },
+    {
+      "address": "1:2:3:4:5:6:7:8",
+      "blocked": "not global unicast"
+    },
+    {
+      "address": "1:2:3:4:5:6:7:8:9",
+      "blocked": "unparseable address"
+    },
+    {
+      "address": "fe80::1%eth0",
+      "blocked": "not global unicast"
+    }
+  ]
+}

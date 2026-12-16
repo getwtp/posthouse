@@ -1,0 +1,39 @@
+[package]
+name = "relayd"
+version = "0.1.0"
+edition = "2021"
+description = "The production Wayfarer relay: a native server state machine over the wtp wire codec."
+license = "AGPL-3.0-only"
+repository = "https://github.com/getwtp/wayfarer"
+readme = "README.md"
+publish = false
+
+[lib]
+name = "relayd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "relayd"
+path = "src/main.rs"
+
+[[bin]]
+name = "relayd-client"
+path = "src/bin/client.rs"
+
+[dependencies]
+# The wire codec, not a second implementation of it. Pinned to the same tag the
+# tree loads as `browser/wtp.wasm`. See README "Dependencies".
+wtp = { git = "https://github.com/getwtp/translator", tag = "v1.5.0" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
+tokio-tungstenite = "0.28"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+getrandom = "0.2"
+
+[dev-dependencies]
+# Reads `spec/vectors.json` in the tests. Test-only, like the `wtp` crate's own
+# vectors suite; nothing on the data path sees it.
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,466 @@
+//! Sessions: the identity, the token chain, the stream table and the carriers
+//! attached to them (draft 02 §8.1).
+//!
+//! A session outlives its carriers for a bounded grace window, so the state that
+//! used to live on a socket lives here. A carrier owns its own `HELLO`, windows,
+//! `PING` state and lifetime; what it shares is the session.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::mpsc;
+use wtp::wire::caps::Cap;
+use wtp::wire::VERSION_V2;
+use wtp::{code, Error};
+
+use crate::config::{Config, STREAM_QUEUE};
+use crate::negotiate::{advertised_carriers, session_caps_key};
+use crate::window::Window;
+
+pub type CarrierId = u64;
+pub type StreamId = u32;
+
+/// What a carrier hands its stream's socket task.
+#[derive(Debug)]
+pub enum StreamCtl {
+    Data(Vec<u8>),
+    Fin,
+    Reset,
+}
+
+/// The receive side of one stream's window: what the client may still send and
+/// what has arrived since the last `WINDOW` (draft 01 §7).
+#[derive(Debug)]
+pub struct RecvLedger {
+    pub remaining: u32,
+    pub consumed: u32,
+}
+
+/// One stream, as the session holds it: the carrier it is pinned to and the
+/// handles a frame for it needs.
+#[derive(Clone)]
+pub struct StreamSlot {
+    pub carrier: CarrierId,
+    pub ctl: mpsc::Sender<StreamCtl>,
+    pub send_window: Arc<Window>,
+    pub recv: Arc<Mutex<RecvLedger>>,
+    pub bytes_in: Arc<AtomicU64>,
+    pub bytes_out: Arc<AtomicU64>,
+    /// Set when the client's `FIN` arrived: any later `DATA` is a connection
+    /// fault (draft 01 §4.4 as the Node relay reads it).
+    pub recv_fin: Arc<AtomicBool>,
+}
+
+/// One carrier, as the session holds it: where its frames go and the last id it
+/// may name in `GOAWAY`.
+#[derive(Clone)]
+pub struct CarrierSlot {
+    pub tx: mpsc::Sender<Vec<u8>>,
+    pub last_stream: Arc<AtomicUsize>,
+    pub streams: Arc<AtomicUsize>,
+}
+
+impl CarrierSlot {
+    pub fn new(tx: mpsc::Sender<Vec<u8>>) -> Self {
+        Self {
+            tx,
+            last_stream: Arc::new(AtomicUsize::new(0)),
+            streams: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+struct Inner {
+    token: Option<[u8; 16]>,
+    caps_key: Option<String>,
+    version: u16,
+    carriers: HashMap<CarrierId, CarrierSlot>,
+    streams: HashMap<StreamId, StreamSlot>,
+    last_stream_id: u32,
+    bytes_in: u64,
+    bytes_out: u64,
+    closed: bool,
+    generation: u64,
+}
+
+pub struct Session {
+    pub id: u64,
+    pub ip: IpAddr,
+    pub cfg: Arc<Config>,
+    inner: Mutex<Inner>,
+}
+
+/// Limits and starting windows for one `CONNECT`, all from this carrier's `HELLO`
+/// exchange.
+pub struct OpenStream {
+    pub max_streams: usize,
+    pub send_window: u32,
+    pub recv_window: u32,
+}
+
+/// An accepted stream, handed back to the carrier task to spawn.
+pub struct Opened {
+    pub ctl: mpsc::Receiver<StreamCtl>,
+    pub slot: StreamSlot,
+}
+
+pub enum OpenFailure {
+    /// Ends the carrier (`ERROR`).
+    Fault(Error),
+    /// Refuses this one stream (`RESET`) and the session survives.
+    Refused(u16, &'static str),
+}
+
+/// The stream a frame names, from the point of view of the carrier that carried
+/// it.
+pub enum Lookup {
+    Missing,
+    Pinned(StreamSlot),
+    Misbound,
+}
+
+impl Session {
+    fn new(id: u64, ip: IpAddr, version: u16, cfg: Arc<Config>) -> Self {
+        Self {
+            id,
+            ip,
+            cfg,
+            inner: Mutex::new(Inner {
+                token: None,
+                caps_key: None,
+                version,
+                carriers: HashMap::new(),
+                streams: HashMap::new(),
+                last_stream_id: 0,
+                bytes_in: 0,
+                bytes_out: 0,
+                closed: false,
+                generation: 0,
+            }),
+        }
+    }
+
+    pub fn version(&self) -> u16 {
+        self.inner.lock().expect("session").version
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.inner.lock().expect("session").closed
+    }
+
+    /// §8.2, §3.5, §3.5.1: every refusal here is this carrier's alone — it fails
+    /// its handshake and never joins, and the session carries on untouched.
+    fn join(
+        &self,
+        carrier: CarrierId,
+        slot: CarrierSlot,
+        version: u16,
+        caps: &[Cap],
+    ) -> Result<(), Error> {
+        let mut inner = self.inner.lock().expect("session");
+        if version != inner.version {
+            return Err(Error::new(
+                code::PROTOCOL_VIOLATION,
+                "carrier version differs from the session",
+            ));
+        }
+        if inner.carriers.len() >= self.cfg.max_carriers_per_session {
+            return Err(Error::new(
+                code::BLOCKED_BY_POLICY,
+                "too many carriers for this session",
+            ));
+        }
+        if inner.version >= VERSION_V2 {
+            if !advertised_carriers(caps).contains(&1) {
+                return Err(Error::new(
+                    code::PROTOCOL_VIOLATION,
+                    "ws is not in the offered carriers",
+                ));
+            }
+            let key = session_caps_key(caps);
+            match &inner.caps_key {
+                None => inner.caps_key = Some(key),
+                Some(existing) if existing != &key => {
+                    return Err(Error::new(
+                        code::PROTOCOL_VIOLATION,
+                        "carrier capabilities differ from the session's",
+                    ))
+                }
+                Some(_) => {}
+            }
+        }
+        inner.generation += 1;
+        inner.carriers.insert(carrier, slot);
+        Ok(())
+    }
+
+    /// §8.5: one monotonic id sequence for the whole session, above the highest id
+    /// already used and never reused. The id is consumed by `CONNECT` whether the
+    /// stream opens or not.
+    pub fn open_stream(
+        &self,
+        carrier: CarrierId,
+        id: StreamId,
+        limits: &OpenStream,
+    ) -> std::result::Result<Opened, OpenFailure> {
+        if id == 0 {
+            return Err(OpenFailure::Fault(Error::protocol("CONNECT on stream 0")));
+        }
+        let mut inner = self.inner.lock().expect("session");
+        if id <= inner.last_stream_id {
+            return Err(OpenFailure::Fault(Error::new(
+                code::INVALID_STREAM,
+                "stream id reused",
+            )));
+        }
+        inner.last_stream_id = id;
+        let count = inner
+            .carriers
+            .get(&carrier)
+            .map(|c| c.streams.load(Ordering::Relaxed))
+            .unwrap_or(0);
+        if count >= limits.max_streams {
+            return Err(OpenFailure::Refused(code::STREAM_LIMIT, "too many streams"));
+        }
+        let (ctl, rx) = mpsc::channel(STREAM_QUEUE);
+        let slot = StreamSlot {
+            carrier,
+            ctl,
+            send_window: Arc::new(Window::new(limits.send_window)),
+            recv: Arc::new(Mutex::new(RecvLedger {
+                remaining: limits.recv_window,
+                consumed: 0,
+            })),
+            bytes_in: Arc::new(AtomicU64::new(0)),
+            bytes_out: Arc::new(AtomicU64::new(0)),
+            recv_fin: Arc::new(AtomicBool::new(false)),
+        };
+        if let Some(c) = inner.carriers.get(&carrier) {
+            c.streams.fetch_add(1, Ordering::Relaxed);
+        }
+        inner.streams.insert(id, slot.clone());
+        Ok(Opened { ctl: rx, slot })
+    }
+
+    /// A frame named this stream: is it this carrier's to touch (§8.3)?
+    pub fn lookup(&self, carrier: CarrierId, id: StreamId) -> Lookup {
+        match self.inner.lock().expect("session").streams.get(&id) {
+            None => Lookup::Missing,
+            Some(slot) if slot.carrier == carrier => Lookup::Pinned(slot.clone()),
+            Some(_) => Lookup::Misbound,
+        }
+    }
+
+    /// Drops a stream and gives its carrier back the slot it occupied.
+    pub fn end_stream(&self, id: StreamId) {
+        let mut inner = self.inner.lock().expect("session");
+        if let Some(slot) = inner.streams.remove(&id) {
+            if let Some(carrier) = inner.carriers.get(&slot.carrier) {
+                carrier.streams.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn stream_count(&self) -> usize {
+        self.inner.lock().expect("session").streams.len()
+    }
+
+    /// Counts bytes both ways, and reports a session that has spent its quota.
+    pub fn add_bytes_in(&self, len: u64) -> bool {
+        let mut inner = self.inner.lock().expect("session");
+        inner.bytes_in += len;
+        self.cfg.session_byte_limit == 0 || inner.bytes_in <= self.cfg.session_byte_limit
+    }
+
+    pub fn add_bytes_out(&self, len: u64) {
+        self.inner.lock().expect("session").bytes_out += len;
+    }
+
+    pub fn bytes(&self) -> (u64, u64) {
+        let inner = self.inner.lock().expect("session");
+        (inner.bytes_in, inner.bytes_out)
+    }
+
+    pub fn token(&self) -> Option<[u8; 16]> {
+        self.inner.lock().expect("session").token
+    }
+
+    fn set_closed(&self) -> bool {
+        let mut inner = self.inner.lock().expect("session");
+        let first = !inner.closed;
+        inner.closed = true;
+        inner.carriers.clear();
+        inner.streams.clear();
+        first
+    }
+
+    fn last_stream(&self, carrier: CarrierId) -> u32 {
+        self.inner
+            .lock()
+            .expect("session")
+            .carriers
+            .get(&carrier)
+            .map(|c| c.last_stream.load(Ordering::Relaxed) as u32)
+            .unwrap_or(0)
+    }
+}
+
+struct Table {
+    tokens: HashMap<[u8; 16], Arc<Session>>,
+    sessions: HashMap<u64, Arc<Session>>,
+    next_id: u64,
+}
+
+/// The live sessions and the token chain that lets a carrier find its own
+/// (§8.4). A token is single-use: the attach rotates it in the same step that a
+/// carrier joins, so a second carrier presenting the same token can only start a
+/// fresh session.
+pub struct Sessions {
+    cfg: Arc<Config>,
+    table: Mutex<Table>,
+}
+
+impl Sessions {
+    pub fn new(cfg: Arc<Config>) -> Arc<Self> {
+        Arc::new(Self {
+            cfg,
+            table: Mutex::new(Table {
+                tokens: HashMap::new(),
+                sessions: HashMap::new(),
+                next_id: 1,
+            }),
+        })
+    }
+
+    /// §8.4: an unusable token grants no old state and no oracle. The `HELLO` is
+    /// answered normally and a fresh session starts in its place. The token is
+    /// only spent by a join that succeeds, so a carrier refused for its
+    /// capabilities leaves the chain the client holds intact.
+    pub fn attach(
+        &self,
+        token: &[u8],
+        version: u16,
+        caps: &[Cap],
+        carrier: CarrierId,
+        slot: CarrierSlot,
+        ip: IpAddr,
+    ) -> Result<Arc<Session>, Error> {
+        let mut table = self.table.lock().expect("sessions");
+        let existing = if version >= VERSION_V2 && token.len() == 16 {
+            let key: [u8; 16] = token.try_into().expect("16 bytes");
+            table.tokens.get(&key).cloned()
+        } else {
+            None
+        };
+        match existing {
+            Some(session) if !session.is_closed() => {
+                session.join(carrier, slot, version, caps)?;
+                self.rotate(&mut table, &session);
+                Ok(session)
+            }
+            _ => {
+                if table.sessions.len() >= self.cfg.max_sessions {
+                    return Err(Error::new(
+                        code::THROTTLED,
+                        "retry-after=5 session cap reached",
+                    ));
+                }
+                let id = table.next_id;
+                table.next_id += 1;
+                let session = Arc::new(Session::new(id, ip, version, self.cfg.clone()));
+                session.join(carrier, slot, version, caps)?;
+                table.sessions.insert(id, session.clone());
+                if version >= VERSION_V2 {
+                    self.rotate(&mut table, &session);
+                }
+                Ok(session)
+            }
+        }
+    }
+
+    /// §8.4: every `HELLO` response issues a fresh token and invalidates the one
+    /// presented, so the chain moves forward and a replay is worth nothing.
+    fn rotate(&self, table: &mut Table, session: &Arc<Session>) -> [u8; 16] {
+        let mut token = [0u8; 16];
+        if getrandom::getrandom(&mut token).is_err() {
+            // No randomness means no safe token: fail closed by leaving the old
+            // one unregistered, which makes the next attach a fresh session.
+            token = [0u8; 16];
+        }
+        {
+            let mut inner = session.inner.lock().expect("session");
+            if let Some(old) = inner.token.take() {
+                table.tokens.remove(&old);
+            }
+            if token != [0u8; 16] {
+                table.tokens.insert(token, session.clone());
+                inner.token = Some(token);
+            }
+        }
+        token
+    }
+
+    /// §8.2: a carrier is gone. Its streams go with it (§8.3 — a stream is pinned
+    /// to its carrier, and this build advertises no `stream-resume`), and when it
+    /// was the last one the session gets its grace window (§8.4).
+    pub fn detach(self: &Arc<Self>, session: &Arc<Session>, carrier: CarrierId) {
+        let (empty, generation) = {
+            let mut inner = session.inner.lock().expect("session");
+            inner.carriers.remove(&carrier);
+            let pinned: Vec<StreamId> = inner
+                .streams
+                .iter()
+                .filter(|(_, s)| s.carrier == carrier)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in pinned {
+                inner.streams.remove(&id);
+            }
+            inner.generation += 1;
+            (inner.carriers.is_empty(), inner.generation)
+        };
+        if !empty || session.is_closed() {
+            return;
+        }
+        let sessions = Arc::clone(self);
+        let session = Arc::clone(session);
+        tokio::spawn(async move {
+            tokio::time::sleep(sessions.cfg.session_grace).await;
+            let stale = {
+                let inner = session.inner.lock().expect("session");
+                inner.carriers.is_empty() && inner.generation == generation
+            };
+            if stale {
+                sessions.end(&session);
+            }
+        });
+    }
+
+    /// Ends one session: its token stops working, its carriers close and its
+    /// streams die with it.
+    pub fn end(&self, session: &Arc<Session>) {
+        let first = session.set_closed();
+        if !first {
+            return;
+        }
+        let mut table = self.table.lock().expect("sessions");
+        if let Some(token) = session.token() {
+            table.tokens.remove(&token);
+        }
+        table.sessions.remove(&session.id);
+    }
+
+    pub fn last_stream(&self, session: &Arc<Session>, carrier: CarrierId) -> u32 {
+        session.last_stream(carrier)
+    }
+
+    pub fn len(&self) -> usize {
+        self.table.lock().expect("sessions").sessions.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}

@@ -1,0 +1,108 @@
+//! Negotiation and framing decisions, against the same cases `relay/test/*.test.mjs`
+//! pins on the Node side.
+
+use relayd::codec;
+use relayd::negotiate::{
+    advertised_carriers, check_caps, offer_encoding, select_version, server_caps, session_caps_key,
+};
+use wtp::code;
+use wtp::wire::caps::{Cap, Encoding, CARRIER, CARRIER_WS, PRIORITY, RESOLVE, SESSION_RESUME};
+use wtp::wire::VERSION_V2;
+
+#[test]
+fn version_selection_is_the_highest_the_server_speaks_at_most_the_clients() {
+    assert_eq!(select_version(2, 2).expect("v2"), 2);
+    assert_eq!(select_version(1, 2).expect("v1 client"), 1);
+    assert_eq!(select_version(3, 2).expect("newer client"), 2);
+    assert_eq!(select_version(2, 1).expect("v1-only relay"), 1);
+    let err = select_version(0, 2).expect_err("version 0");
+    assert_eq!(err.code, code::UNSUPPORTED_VERSION);
+}
+
+#[test]
+fn a_version_offering_hello_is_always_v1_encoded() {
+    // §3.4: a client's first HELLO cannot know the version yet, so its caps are
+    // plain v1 TLVs; only a carrier carrying a session token uses v2.
+    assert_eq!(offer_encoding(2, true), Encoding::V1);
+    assert_eq!(offer_encoding(2, false), Encoding::V2);
+    assert_eq!(offer_encoding(1, false), Encoding::V1);
+}
+
+#[test]
+fn the_server_advertises_ws_and_the_capabilities_it_actually_serves() {
+    let v1 = server_caps(1);
+    assert!(v1
+        .iter()
+        .any(|c| c.id == CARRIER && c.value == [CARRIER_WS]));
+    assert!(v1.iter().any(|c| c.id == RESOLVE));
+    assert!(!v1.iter().any(|c| c.id == SESSION_RESUME));
+
+    let v2 = server_caps(VERSION_V2);
+    assert!(v2.iter().any(|c| c.id == SESSION_RESUME));
+    // `stream-resume` is never advertised: RESUME/RESUMED are not implemented.
+    assert!(!v2.iter().any(|c| c.id == wtp::wire::caps::STREAM_RESUME));
+    // No datagram carrier exists in this build.
+    assert!(!v2
+        .iter()
+        .any(|c| c.id == wtp::wire::caps::DATAGRAM_RELIABILITY));
+}
+
+#[test]
+fn an_unknown_required_capability_ends_the_handshake() {
+    let fatal = vec![Cap::new(0x7f, true, &[])];
+    let err = check_caps(&fatal).expect_err("required unknown");
+    assert_eq!(err.code, code::NO_COMMON_CAPABILITY);
+
+    let optional = vec![Cap::new(0x7e, false, &[0xbe, 0xef])];
+    check_caps(&optional).expect("an optional unknown is skipped");
+
+    // A known id whose value is unreadable is unknown for §3.3's purposes.
+    let bad_value = vec![Cap::new(CARRIER, true, &[9])];
+    assert_eq!(
+        check_caps(&bad_value).expect_err("carrier 9").code,
+        code::NO_COMMON_CAPABILITY
+    );
+}
+
+#[test]
+fn session_scoped_caps_have_to_agree_across_carriers() {
+    let first = vec![
+        Cap::new(CARRIER, false, &[CARRIER_WS]),
+        Cap::new(PRIORITY, false, &[1]),
+    ];
+    let same = vec![
+        Cap::new(PRIORITY, false, &[1]),
+        Cap::new(CARRIER, false, &[CARRIER_WS]),
+    ];
+    let differs = vec![
+        Cap::new(CARRIER, false, &[CARRIER_WS]),
+        Cap::new(PRIORITY, false, &[0]),
+    ];
+    assert_eq!(session_caps_key(&first), session_caps_key(&same));
+    assert_ne!(session_caps_key(&first), session_caps_key(&differs));
+    // A repeated carrier value is a union, not a difference.
+    let union = vec![
+        Cap::new(CARRIER, false, &[CARRIER_WS]),
+        Cap::new(CARRIER, false, &[3]),
+    ];
+    assert_eq!(advertised_carriers(&union), vec![1, 3]);
+}
+
+#[test]
+fn the_frames_the_relay_writes_decode_the_way_the_vectors_say() {
+    let reset = codec::reset(1, code::BLOCKED_BY_POLICY, "");
+    assert_eq!(reset, vec![0x06, 0x00, 0x01, 0x03, 0x04, 0x01, 0x00]);
+
+    let window = codec::window(7, 65536);
+    assert_eq!(window, vec![0x04, 0x00, 0x07, 0x04, 0x00, 0x00, 0x01, 0x00]);
+
+    let frames = codec::decode_message(&codec::error(code::THROTTLED, "retry-after=60"), 65_536)
+        .expect("decode");
+    assert_eq!(frames[0].kind, wtp::frame::ERROR);
+    assert_eq!(&frames[0].payload[..2], &[0x03, 0x01]);
+
+    let frames = codec::decode_message(&reset, 65_536).expect("decode");
+    let (code_value, reason) = codec::decode_reset(&frames[0].payload);
+    assert_eq!(code_value, code::BLOCKED_BY_POLICY);
+    assert_eq!(reason, "");
+}
