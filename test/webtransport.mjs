@@ -199,6 +199,10 @@ try {
       caps: [
         { id: P.CAPS.CARRIER, value: Buffer.from([1]) },
         { id: P.CAPS.CARRIER, value: Buffer.from([3]) },
+        // §3.5: session-scoped caps must agree on every carrier, and the
+        // WebTransport client that attaches below offers resumption.
+        { id: P.CAPS.SESSION_RESUME, value: Buffer.alloc(0) },
+        { id: P.CAPS.STREAM_RESUME, value: Buffer.alloc(0) },
       ],
     });
     const first = session.open("127.0.0.1", origin.port);

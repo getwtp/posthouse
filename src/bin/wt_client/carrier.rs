@@ -165,8 +165,10 @@ async fn read_control(mut recv: RecvStream, inbox: mpsc::Sender<Inbound>) {
             if preface.len() < wtp::frame::PREFACE.len() {
                 continue;
             }
-            let head = &chunk[wtp::frame::PREFACE.len() - (preface.len() - n)..];
-            buf.extend_from_slice(head);
+            // This read may end exactly at the last preface byte, in which case
+            // there are no frame bytes in it — the rest of `chunk` is unread.
+            let used_by_preface = wtp::frame::PREFACE.len() - (preface.len() - n);
+            buf.extend_from_slice(&chunk[used_by_preface..n]);
         } else {
             buf.extend_from_slice(&chunk[..n]);
         }

@@ -74,9 +74,6 @@ Deliberately **not** here, and not advertised in any capability list:
 
 - Per-destination pacing beyond the scheduler in `sched` (A4's adaptive
   controller).
-- A `RESUME` handshake on the WebTransport carrier driven by an in-tree client:
-  the relay handles it, the WebTransport test client does not send one yet (see
-  [docs/interop-matrix.md](../docs/interop-matrix.md) for the cell and its owner).
 - Raw TCP carriers (value `2`), which are reserved by the draft.
 - Any HTTP knowledge. The relay forwards bytes and cannot read them.
 
@@ -98,7 +95,7 @@ Deliberately **not** here, and not advertised in any capability list:
 | `src/carrier/` | One carrier: handshake, frame dispatch, idle timeout, over either transport. |
 | `src/carrier/link/` | The transport itself: `ws` (one coalesced WebSocket) and `wt` (a control stream, one stream per WTP stream, one writer per stream). |
 | `src/webtransport.rs` | The QUIC/HTTP-3 endpoint, its TLS identity, and the per-IP cap it shares with the WebSocket listener. |
-| `src/bin/wt_client/` | `relayd-wt-client`: a WebTransport client for the tests, beside the browser's own carrier (`browser/wt.js`). |
+| `src/bin/wt_client/` | `relayd-wt-client`: a WebTransport client for the tests, beside the browser's own carrier (`browser/wt.js`). It also drives A6's `RESUME` and priorities cells over QUIC (`--resume`, `--priority`). |
 | `src/forward.rs` | One stream: dial, forward under both windows, end. |
 | `src/window.rs` | A byte ledger with a waker — used for both windows. |
 | `src/pool.rs` | Reusable frame buffers, recycled through the WebSocket sink. |

@@ -520,10 +520,18 @@ const CELLS = [
     carrier: "WebTransport",
     peers: "v2 client → v2 relay (Rust)",
     feature: "stream resume",
-    gap: {
-      reason:
-        "no in-tree WebTransport client sends RESUME; relayd handles it on the same Conn path as WebSocket, but no test drives it over QUIC",
-      owner: "A6 follow-up: relayd-wt-client RESUME support",
+    run: async (c) => {
+      const run = await wtClient(c.rust, [
+        "--host=127.0.0.1",
+        `--port=${c.echo.port}`,
+        "--resume",
+        "--bytes=262144",
+        "--first=131072",
+      ]);
+      assert.equal(run.code, 0, run.out + run.err);
+      assert.match(run.out, /wt-client resume version=2 bytes=262144 sent=262144/);
+      const replay = Number(run.out.match(/replay=(\d+)/)?.[1] ?? -1);
+      assert.ok(replay >= 0, "the client reports what it retransmitted");
     },
   },
   {
@@ -531,10 +539,28 @@ const CELLS = [
     carrier: "WebTransport",
     peers: "v2 client → v2 relay (Rust)",
     feature: "session resume",
-    gap: {
-      reason:
-        "relayd-wt-client neither prints the token it was issued nor offers to chain one, so a second QUIC carrier cannot be attached in a test",
-      owner: "A6 follow-up: relayd-wt-client token chaining",
+    run: async (c) => {
+      const first = await wtClient(c.rust, [
+        "--host=127.0.0.1",
+        `--port=${c.echo.port}`,
+        "--bytes=65536",
+      ]);
+      assert.equal(first.code, 0, first.out + first.err);
+      const token = first.out.match(/wt-client session=([0-9a-f]{32})/)?.[1];
+      assert.ok(token, `no session token was printed:
+${first.out}`);
+      // §8.4: the next carrier attaches with the rotated token and continues
+      // the session's id space.
+      const second = await wtClient(c.rust, [
+        "--host=127.0.0.1",
+        `--port=${c.echo.port}`,
+        `--session=${token}`,
+        "--start-id=2",
+        "--bytes=65536",
+        "--expect-version=2",
+      ]);
+      assert.equal(second.code, 0, second.out + second.err);
+      assert.match(second.out, /wt-client ok version=2/);
     },
   },
   {
@@ -542,10 +568,15 @@ const CELLS = [
     carrier: "WebTransport",
     peers: "v2 client → v2 relay (Rust)",
     feature: "priorities/parent",
-    gap: {
-      reason:
-        "relayd-wt-client's CONNECT carries no weight or parent option; the scheduler is shared with the WebSocket carrier, which the ws cell proves",
-      owner: "A6 follow-up: relayd-wt-client CONNECT options",
+    run: async (c) => {
+      const run = await wtClient(c.rust, [
+        "--host=127.0.0.1",
+        `--port=${c.echo.port}`,
+        `--parent-port=${c.firehose.port}`,
+        "--priority",
+      ]);
+      assert.equal(run.code, 0, run.out + run.err);
+      assert.match(run.out, /wt-client priority version=2 blocked=true served=true child=child/);
     },
   },
 ];
@@ -561,7 +592,7 @@ try {
     "--allow-private",
     "--ports=any",
     "--udp-ports=any",
-    "--grace-ms=2000",
+    "--grace-ms=10000",
   ]);
 
   const rows = [];

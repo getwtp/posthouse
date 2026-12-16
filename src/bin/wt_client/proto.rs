@@ -12,6 +12,7 @@ use wtp::frame::{self as wf, FIN_FLAG};
 use wtp::wire::caps::{Encoding, CARRIER, CARRIER_WS};
 use wtp::wire::connect::{self, ConnectOpts, TCP, UDP};
 use wtp::wire::hello::{self, Hello};
+use wtp::wire::resume::{self as wire_resume, StreamState};
 use wtp::{code, Error, Result, VERSION_MAX};
 
 /// §11.1: the header of a `DATAGRAM` frame — type and flags, the stream id and
@@ -74,6 +75,9 @@ pub struct Offer {
     /// client that offers datagrams advertises carrier value 4 and
     /// `datagram-reliability` with it (§3.5.1, §3.5.2).
     pub max_datagram: u16,
+    /// §3.5.2: this client can reconcile a stream table with `RESUME`, so it
+    /// offers `session-resume` and `stream-resume` beside the session token.
+    pub resume: bool,
 }
 
 impl Offer {
@@ -84,6 +88,10 @@ impl Offer {
         }
         if self.max_datagram > 0 {
             caps.push(Capability::new(CAP_DATAGRAM_RELIABILITY, false, &[0]));
+        }
+        if self.resume {
+            caps.push(Capability::new(CAP_SESSION_RESUME, false, &[]));
+            caps.push(Capability::new(CAP_STREAM_RESUME, false, &[]));
         }
         caps
     }
@@ -152,6 +160,20 @@ pub struct Client {
     carrier_datagram: usize,
     /// §4.1: what the relay said it accepts.
     pub max_datagram: usize,
+    /// §4.1, §7.4: the per-stream window this carrier granted, which is what a
+    /// resumed stream starts with.
+    pub peer_stream_window: u32,
+    /// §8.4: the token this session's last `HELLO` issued, to attach the next
+    /// carrier with.
+    server_session: Vec<u8>,
+    /// §7.2: from `RESUMED`, what the relay received from us for each stream —
+    /// where a retransmission starts.
+    resumed: BTreeMap<u32, u32>,
+    /// Suppress `WINDOW` grants so a stream's queue at the relay cannot drain;
+    /// the priority scenario needs a parent that stays backed up.
+    pub hold_credit: bool,
+    /// §7.1: whether this carrier's `RESUME` has been answered.
+    resumed_seen: bool,
     /// Sends past the advertised maximum on purpose, so the relay's own drop can
     /// be tested rather than the sender's.
     pub ignore_datagram_max: bool,
@@ -184,6 +206,11 @@ impl Client {
             next_stream: first.max(1),
             carrier_datagram: 0,
             max_datagram: 0,
+            peer_stream_window: 0,
+            server_session: Vec::new(),
+            resumed: BTreeMap::new(),
+            hold_credit: false,
+            resumed_seen: false,
             ignore_datagram_max: false,
             offer,
         };
@@ -256,6 +283,7 @@ impl Client {
     fn on_frame(&mut self, f: &wf::Frame<'_>) -> Result<()> {
         match f.kind {
             wf::HELLO => self.on_hello(f.payload),
+            wf::RESUMED => self.on_resumed(f.payload),
             wf::DATA => {
                 let len = f.payload.len() as u32;
                 // Both ledgers, charged on arrival like the relay charges its own:
@@ -269,7 +297,8 @@ impl Client {
                 }
                 self.recv_session -= len;
                 self.recv_session_consumed += len;
-                let session_grant = if self.recv_session_consumed >= (self.recv_session / 2).max(1)
+                let session_grant = if !self.hold_credit
+                    && self.recv_session_consumed >= (self.recv_session / 2).max(1)
                 {
                     self.recv_session += self.recv_session_consumed;
                     Some(std::mem::take(&mut self.recv_session_consumed))
@@ -278,6 +307,7 @@ impl Client {
                 };
 
                 let mut stream_grant = None;
+                let hold_credit = self.hold_credit;
                 if let Some(stream) = self.streams.get_mut(&f.stream) {
                     if len > stream.recv_window {
                         return Err(Error::new(
@@ -288,7 +318,7 @@ impl Client {
                     stream.recv_window -= len;
                     stream.recv_consumed += len;
                     stream.buffered.extend(f.payload.iter().copied());
-                    if stream.recv_consumed >= (stream.recv_window / 2).max(1) {
+                    if !hold_credit && stream.recv_consumed >= (stream.recv_window / 2).max(1) {
                         stream.recv_window += stream.recv_consumed;
                         stream_grant = Some(std::mem::take(&mut stream.recv_consumed));
                     }
@@ -378,14 +408,23 @@ impl Client {
         self.max_frame = hello.max_frame;
         self.max_datagram = hello.max_datagram as usize;
         self.send_session = hello.init_session_window;
+        self.peer_stream_window = hello.init_stream_window;
+        // §8.4: the rotated token the next carrier attaches with.
+        self.server_session = hello.session.clone();
         self.ready = true;
         Ok(())
     }
 
     pub fn open(&mut self, host: &str, port: u16) -> Result<u32> {
+        self.open_with(host, port, ConnectOpts::default())
+    }
+
+    /// §4.2, §9: a stream with scheduling metadata, which is how the priority
+    /// scenario names a `weight` and a `parent`.
+    pub fn open_with(&mut self, host: &str, port: u16, opts: ConnectOpts) -> Result<u32> {
         let id = self.next_stream;
         self.next_stream += 1;
-        let payload = connect::encode(TCP, host, port, &ConnectOpts::default())?;
+        let payload = connect::encode(TCP, host, port, &opts)?;
         let mut bytes = Vec::new();
         wf::put_frame(&mut bytes, wf::CONNECT, 0, id, &payload);
         self.out.push(Outgoing {
@@ -530,6 +569,132 @@ impl Client {
         self.streams
             .get(&id)
             .map(|s| (s.sent, s.received, s.recv_fin, s.reset))
+    }
+
+    /// §8.4: the token the last `HELLO` issued.
+    pub fn session_token(&self) -> &[u8] {
+        &self.server_session
+    }
+
+    /// §7.2: what this client still knows, in the one layout both halves use.
+    /// `recv_offset` counts bytes received in order — read out plus buffered —
+    /// and `sent_offset` counts bytes put on a carrier.
+    pub fn resume_entries(&self) -> Vec<StreamState> {
+        self.streams
+            .iter()
+            .filter(|(_, stream)| stream.reset.is_none())
+            .map(|(id, stream)| StreamState {
+                stream: *id,
+                recv_offset: (stream.received + stream.buffered.len()) as u32,
+                sent_offset: stream.sent as u32,
+                flags: if stream.recv_fin {
+                    wire_resume::FIN_RECEIVED
+                } else {
+                    0
+                },
+                code: 0,
+            })
+            .collect()
+    }
+
+    /// §7.3: the answer to `RESUME`, applied to the table. The relay's
+    /// `recv_offset` is where a retransmission starts; a stream it does not name
+    /// is gone and is reset locally.
+    fn on_resumed(&mut self, payload: &[u8]) -> Result<()> {
+        self.resumed_seen = true;
+        for entry in wire_resume::decode(payload)? {
+            let Some(stream) = self.streams.get_mut(&entry.stream) else {
+                continue;
+            };
+            // §7.4: a resumed stream starts with the new carrier's windows.
+            stream.send_window = self.peer_stream_window;
+            stream.recv_window = 262_144;
+            stream.recv_consumed = 0;
+            self.resumed.insert(entry.stream, entry.recv_offset);
+        }
+        // §7.4: a stream absent from `RESUMED` is reset locally with
+        // INVALID_STREAM and may be retried with a new id.
+        let named: Vec<u32> = self.resumed.keys().copied().collect();
+        for (id, stream) in self.streams.iter_mut() {
+            if stream.reset.is_none() && !named.contains(id) {
+                stream.reset = Some(code::INVALID_STREAM);
+            }
+        }
+        Ok(())
+    }
+
+    /// §7.1: the carrier's `RESUME` has been answered, so data may flow.
+    pub fn resume_answered(&self) -> bool {
+        self.resumed_seen
+    }
+
+    /// §7.2: where a retransmission for `id` starts, from the relay's answer.
+    pub fn resume_from(&self, id: u32) -> Option<u32> {
+        self.resumed.get(&id).copied()
+    }
+
+    /// Every byte this side has received for `id`, read out or still buffered.
+    pub fn bytes_received(&self, id: u32) -> usize {
+        self.streams
+            .get(&id)
+            .map(|stream| stream.received + stream.buffered.len())
+            .unwrap_or(0)
+    }
+
+    /// §8.4: attaches a new carrier to the session the token names. The preface
+    /// opens the new transport, the version is already settled so the caps are
+    /// version-2 encoded, and every window starts from the new `HELLO`.
+    pub fn reattach(&mut self, token: &[u8]) -> Result<()> {
+        self.offer.session = token.to_vec();
+        self.offer.v2_caps = true;
+        self.encoding = Encoding::V2;
+        self.ready = false;
+        self.version = 0;
+        self.send_session = 0;
+        self.send_session_used = 0;
+        self.recv_session_consumed = 0;
+        self.preface_sent = false;
+        self.inbuf.clear();
+        self.out.clear();
+        self.resumed.clear();
+        self.resumed_seen = false;
+        self.queue_hello()
+    }
+
+    /// §7.2: the client's `RESUME`, built from this table and queued on the
+    /// control channel ahead of anything that follows.
+    pub fn queue_resume(&mut self) -> Result<()> {
+        let entries = self.resume_entries();
+        let payload = wire_resume::encode(&entries)?;
+        let mut bytes = Vec::new();
+        wf::put_frame(&mut bytes, wf::RESUME, 0, 0, &payload);
+        self.out.push(Outgoing {
+            channel: Channel::Control,
+            bytes,
+        });
+        Ok(())
+    }
+
+    /// §7: credit granted by hand when a scenario suppresses automatic grants.
+    /// The local ledger moves with it, so the relay's next frame is not refused.
+    pub fn grant(&mut self, id: u32, increment: u32) {
+        let mut payload = Vec::with_capacity(4);
+        wf::put_u32(&mut payload, increment);
+        let mut bytes = Vec::new();
+        wf::put_frame(&mut bytes, wf::WINDOW, 0, id, &payload);
+        if id == 0 {
+            self.recv_session = self.recv_session.saturating_add(increment);
+        } else if let Some(stream) = self.streams.get_mut(&id) {
+            stream.recv_window = stream.recv_window.saturating_add(increment);
+        }
+        self.out.push(Outgoing {
+            channel: if id == 0 {
+                Channel::Control
+            } else {
+                Channel::Stream(id)
+            },
+            bytes,
+        });
     }
 
     fn queue_window(&mut self, channel: Channel, stream: u32, increment: u32) {

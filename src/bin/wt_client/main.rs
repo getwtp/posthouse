@@ -12,7 +12,9 @@
 //! ```
 
 mod carrier;
+mod priority;
 mod proto;
+mod resume;
 mod udp;
 
 use std::time::{Duration, Instant};
@@ -44,6 +46,10 @@ fn same_stream(id: u32, bytes: &[u8]) {
         );
         offset += used;
     }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn unhex(text: &str) -> Vec<u8> {
@@ -146,6 +152,7 @@ async fn main() {
     let session = flag(&args, "session")
         .map(|hex| unhex(&hex))
         .unwrap_or_default();
+    let reattaching = !session.is_empty();
     let offer = Offer {
         version,
         carriers: if has(&args, "omit-carrier") {
@@ -163,12 +170,15 @@ async fn main() {
         v2_caps: !session.is_empty(),
         session,
         max_datagram: client_max,
+        // §3.5.2: this client can reconcile a stream table across carriers, so
+        // it offers resumption and the session may negotiate it.
+        resume: true,
     };
     let first: u32 = flag(&args, "start-id")
         .and_then(|v| v.parse().ok())
         .unwrap_or(1);
     let mut client = Client::with_first_stream(offer, first).expect("offer");
-    let mut link = Carrier::connect(&url, digest, udp_args.is_some())
+    let mut link = Carrier::connect(&url, digest.clone(), udp_args.is_some())
         .await
         .expect("webtransport");
     client.set_carrier_datagram(link.datagram_limit().unwrap_or(0));
@@ -215,6 +225,74 @@ async fn main() {
         caps_text(&client.caps),
         client.max_datagram
     );
+    // §8.4: the token this carrier was issued, so a harness can attach the next
+    // one and prove the chain across a real QUIC connection.
+    if !client.session_token().is_empty() {
+        println!("wt-client session={}", hex(client.session_token()));
+    }
+
+    // §7.1: a carrier attaching to an existing session sends RESUME as the first
+    // frame after its HELLO when both sides advertised stream-resume. Until it is
+    // answered, nothing else may be sent.
+    if reattaching && client.caps.iter().any(|c| c.id == proto::CAP_STREAM_RESUME) {
+        client.queue_resume().expect("resume");
+        link.send(client.take()).await.expect("resume");
+        while !client.resume_answered() && client.error.is_none() {
+            if Instant::now() > deadline {
+                panic!("RESUME timed out");
+            }
+            let gone = link.closure();
+            tokio::pin!(gone);
+            let event = tokio::select! {
+                event = link.recv() => event,
+                () = &mut gone => None,
+            };
+            match event {
+                Some(Inbound::Control(bytes)) => client.on_bytes(&bytes).expect("on_bytes"),
+                Some(Inbound::Stream(id, bytes)) => {
+                    same_stream(id, &bytes);
+                    client.on_bytes(&bytes).expect("on_bytes")
+                }
+                Some(Inbound::Datagram(bytes)) => client.on_bytes(&bytes).expect("datagram"),
+                None => break,
+            }
+            link.send(client.take()).await.expect("resume frames");
+        }
+        if let Some((code, reason)) = &client.error {
+            println!("wt-client refused code={code:#06x} reason={reason}");
+            link.close().await;
+            return;
+        }
+        assert!(client.resume_answered(), "RESUME was not answered");
+    }
+
+    // A6: the resumption scenario owns its carrier, because the point is that it
+    // loses one and attaches another.
+    if has(&args, "resume") {
+        let scenario = resume::Args {
+            host: host.clone(),
+            port,
+            bytes,
+            first: flag(&args, "first")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(64 * 1024),
+        };
+        resume::run(client, link, &url, digest, scenario).await;
+        return;
+    }
+
+    // A6: priorities, observed as a child that waits behind a live parent.
+    if has(&args, "priority") {
+        let scenario = priority::Args {
+            host: host.clone(),
+            port,
+            parent_port: flag(&args, "parent-port")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(port),
+        };
+        priority::run(client, link, scenario).await;
+        return;
+    }
 
     // A UDP association on the same carrier: the datagram path, driven by its own
     // scenario because a UDP association has no byte stream to argue with.
