@@ -11,6 +11,10 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use posthouse::webtransport;
+
+#[cfg(feature = "alloc-stats")]
+#[global_allocator]
+static ALLOCATOR: posthouse::alloc::Counting = posthouse::alloc::Counting;
 use posthouse::{Config, Shared};
 use tokio::net::TcpListener;
 use wtransport::endpoint::endpoint_side::Server as ServerSide;
@@ -62,6 +66,11 @@ fn main() {
     }
     if let Some(value) = flag("max-conn-per-ip").and_then(|v| v.parse().ok()) {
         cfg.max_connections_per_ip = value;
+    }
+    // The session table's ceiling, raised by a load harness that has to hold
+    // more sessions than a default deployment is sized for.
+    if let Some(value) = flag("max-sessions").and_then(|v| v.parse().ok()) {
+        cfg.max_sessions = value;
     }
     // A3's policy knobs, so the gate can drive the bounds instead of trusting
     // them: the UDP port allowlist, the accepted datagram size, the association
@@ -141,6 +150,19 @@ fn main() {
             cfg.udp_out_rate,
             cfg.udp_idle_timeout.as_millis()
         );
+
+        #[cfg(feature = "alloc-stats")]
+        tokio::spawn(async {
+            use std::sync::atomic::Ordering;
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                println!(
+                    "allocations={} bytes={}",
+                    posthouse::alloc::ALLOCATIONS.load(Ordering::Relaxed),
+                    posthouse::alloc::BYTES.load(Ordering::Relaxed)
+                );
+            }
+        });
 
         let shared = Shared::new(cfg);
         if let Some(wt_port) = wt_port {
