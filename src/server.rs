@@ -103,6 +103,13 @@ pub async fn serve_ws(shared: Arc<Shared>, listener: TcpListener) {
 
 async fn handle_ws(shared: Arc<Shared>, socket: TcpStream, ip: IpAddr, permit: Permit) {
     let _permit = permit;
+    // The Node reference's `ws` server sets `TCP_NODELAY` on every socket it
+    // accepts, and this relay's control frames are small enough for Nagle to
+    // hold them on a path that already has RTT. It costs nothing measurable on
+    // the coupling bench (34.57 s with, 34.83 s without), so this is parity, not
+    // a fix: the Windows gap that run showed was the bench sampling the relay
+    // through a PowerShell spawn (`bench/README.md`).
+    let _ = socket.set_nodelay(true);
     let Ok(ws) = tokio_tungstenite::accept_hdr_async(socket, on_upgrade).await else {
         return;
     };

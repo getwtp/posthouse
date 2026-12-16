@@ -8,7 +8,7 @@
 // The assertions are the point: bytes identical, nothing wedged, memory bounded.
 
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
@@ -127,24 +127,33 @@ function echoOrigin() {
   );
 }
 
-function rssMb(pid) {
+/// One relay's resident bytes, handed to `done` when they are known, or `null`.
+///
+/// On Windows asking the OS about another process is a PowerShell spawn, and it
+/// must not be synchronous: this process is also the client. A blocking spawn
+/// on an interval holds the client out of its own deadlines — the 100-stream
+/// phase reported "timeout waiting for frame" for exactly that reason, and
+/// `--no-rss` was the only way to see the relay was healthy.
+function rssMb(pid, done) {
+  if (process.platform === "win32") {
+    execFile(
+      "powershell",
+      ["-NoProfile", "-Command", `(Get-Process -Id ${pid}).WorkingSet64`],
+      { encoding: "utf8" },
+      (error, out) => done(error ? null : Number(String(out).trim()) / (1024 * 1024)),
+    );
+    return;
+  }
   try {
     if (process.platform === "linux") {
       const status = fs.readFileSync(`/proc/${pid}/status`, "utf8");
       const match = status.match(/VmRSS:\s+(\d+) kB/);
-      return match ? Number(match[1]) / 1024 : null;
+      done(match ? Number(match[1]) / 1024 : null);
+      return;
     }
-    if (process.platform === "win32") {
-      const out = execFileSync(
-        "powershell",
-        ["-NoProfile", "-Command", `(Get-Process -Id ${pid}).WorkingSet64`],
-        { encoding: "utf8" },
-      ).trim();
-      return Number(out) / (1024 * 1024);
-    }
-    return null;
+    done(null);
   } catch {
-    return null;
+    done(null);
   }
 }
 
@@ -177,14 +186,22 @@ const relay = RELAY === "node" ? await nodeRelay() : await rustRelay();
 const big = await streamingOrigin(BYTES);
 const echo = await echoOrigin();
 let peakRss = 0;
-// Sampling on Windows spawns a process, which would skew the transfer timing; a
-// run that wants the rate rather than the RSS passes --no-rss.
-const sampler = args["no-rss"]
+let sampling = false;
+// Asking Windows about another process is a PowerShell spawn, and a spawn in the
+// client's own process is enough to end a 2 s frame deadline: the 100-stream
+// phase failed with "timeout waiting for frame" whenever it ran, and passed
+// without it. So on Windows the sampler is opt-in (`--rss`) and off by default;
+// on Linux the sample is one /proc read and stays on unless `--no-rss`.
+const sampler = args["no-rss"] || (process.platform === "win32" && !args.rss)
   ? null
   : setInterval(() => {
-      const value = rssMb(relay.child.pid);
-      if (value !== null && value > peakRss) peakRss = value;
-    }, process.platform === "win32" ? 500 : 50);
+      if (sampling) return;
+      sampling = true;
+      rssMb(relay.child.pid, (value) => {
+        sampling = false;
+        if (value !== null && value > peakRss) peakRss = value;
+      });
+    }, process.platform === "win32" ? 1000 : 50);
 
 try {
   // ---- 1 GiB, byte-identical ----
