@@ -60,7 +60,7 @@ Deliberately **not** here, and not advertised in any capability list:
 | `src/carrier/` | One carrier: handshake, frame dispatch, idle timeout, over either transport. |
 | `src/carrier/link/` | The transport itself: `ws` (one coalesced WebSocket) and `wt` (a control stream, one stream per WTP stream, one writer per stream). |
 | `src/webtransport.rs` | The QUIC/HTTP-3 endpoint, its TLS identity, and the per-IP cap it shares with the WebSocket listener. |
-| `src/bin/wt_client/` | `relayd-wt-client`: a WebTransport client for the tests, until the browser has one. |
+| `src/bin/wt_client/` | `relayd-wt-client`: a WebTransport client for the tests, beside the browser's own carrier (`browser/wt.js`). |
 | `src/forward.rs` | One stream: dial, forward under both windows, end. |
 | `src/window.rs` | A byte ledger with a waker — used for both windows. |
 | `src/pool.rs` | Reusable frame buffers, recycled through the WebSocket sink. |
@@ -173,7 +173,8 @@ self-signed certificate, which is a harness convenience and not a deployment.
 cargo test                      # 20: window, address parity, negotiation, vectors
 node test/parity.mjs            # the Node side of the parity table
 node test/interop.mjs           # Rust↔Node, both directions
-node test/webtransport.mjs      # A2's gate: WebTransport transfer, refusals, a stalled stream under loss
+node test/webtransport.mjs      # A2's gate on the wire: WebTransport transfer, refusals, a stalled stream under loss
+node ../browser/test-webtransport.mjs   # the same gate from a browser (needs Chrome or Edge)
 node test/soak.mjs              # 1 GiB byte-identical, 100 streams, churn
 node bench/throughput.mjs       # Node vs Rust, per core
 ```

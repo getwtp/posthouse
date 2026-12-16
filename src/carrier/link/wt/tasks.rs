@@ -150,6 +150,20 @@ pub async fn stream_writer(
             biased;
             frame = ctl.recv(), if control_open => match frame {
                 Some(frame) => {
+                    // Control frames go first so a grant is never delayed by data,
+                    // but a `FIN` is not a grant: it ends the stream, and it must
+                    // not overtake the bytes the scheduler already handed over, or
+                    // the client sees data after the end of its stream. Everything
+                    // queued here was queued before the `FIN`, so draining first
+                    // restores the order the scheduler kept.
+                    if frame.first() == Some(&wtp::frame::FIN) {
+                        while let Ok(pending) = data.try_recv() {
+                            if send.write_all(&pending).await.is_err() {
+                                return;
+                            }
+                            drained.notify_one();
+                        }
+                    }
                     if send.write_all(&frame).await.is_err() {
                         return;
                     }
