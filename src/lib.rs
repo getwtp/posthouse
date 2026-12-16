@@ -19,6 +19,7 @@ pub mod codec;
 pub mod config;
 pub mod forward;
 pub mod negotiate;
+pub mod pool;
 pub mod server;
 pub mod session;
 pub mod window;

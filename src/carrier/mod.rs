@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Bytes, Message};
 use tokio_tungstenite::WebSocketStream;
 use wtp::code::{PROTOCOL_VIOLATION, THROTTLED};
 use wtp::wire::caps::Encoding;
@@ -25,13 +25,15 @@ use wtp::Error;
 use crate::codec;
 use crate::config::{Config, CARRIER_QUEUE};
 use crate::negotiate;
+use crate::pool::Pool;
 use crate::session::{CarrierId, CarrierSlot, RecvLedger, Session, Sessions};
 use crate::window::Window;
 
 /// The channels and counters a carrier shares with its session.
 pub struct CarrierChannel {
-    pub rx: mpsc::Receiver<Vec<u8>>,
-    pub tx: mpsc::Sender<Vec<u8>>,
+    pub rx: mpsc::Receiver<Bytes>,
+    pub tx: mpsc::Sender<Bytes>,
+    pub frames: Arc<Pool>,
     pub last_stream: Arc<AtomicUsize>,
     pub streams: Arc<AtomicUsize>,
 }
@@ -50,14 +52,16 @@ pub struct Conn {
     pub sessions: Arc<Sessions>,
     pub ip: IpAddr,
     pub ws: WebSocketStream<TcpStream>,
-    pub rx: mpsc::Receiver<Vec<u8>>,
+    pub rx: mpsc::Receiver<Bytes>,
     pub session: Option<Arc<Session>>,
     pub version: u16,
     pub limits: Limits,
     /// Bytes the client may still send on this carrier (stream 0), draft 01 §7.
     pub send_window: Arc<Window>,
     pub recv: Arc<Mutex<RecvLedger>>,
-    pub carrier_tx: mpsc::Sender<Vec<u8>>,
+    pub carrier_tx: mpsc::Sender<Bytes>,
+    /// Reusable frame buffers, shared with this carrier's streams.
+    pub frames: Arc<Pool>,
     pub last_stream: Arc<AtomicUsize>,
     pub streams: Arc<AtomicUsize>,
     greeted: bool,
@@ -77,6 +81,7 @@ impl Conn {
             tx: carrier_tx,
             last_stream,
             streams,
+            frames,
         } = channel;
         Self {
             id,
@@ -98,6 +103,7 @@ impl Conn {
                 consumed: 0,
             })),
             carrier_tx,
+            frames,
             last_stream,
             streams,
             greeted: false,
@@ -182,9 +188,9 @@ impl Conn {
         // §3.4: which encoding the client used is decided by the version it
         // offered and whether it presented a session token, both readable before
         // the caps list.
-        let (offered, session_len) = peek_offer(&hello_frame.payload).map_err(Fatal::from)?;
+        let (offered, session_len) = peek_offer(hello_frame.payload).map_err(Fatal::from)?;
         let encoding = negotiate::offer_encoding(offered, session_len == 0);
-        let hello = hello::decode(&hello_frame.payload, encoding).map_err(Fatal::from)?;
+        let hello = hello::decode(hello_frame.payload, encoding).map_err(Fatal::from)?;
 
         let version =
             negotiate::select_version(hello.version, self.cfg.max_version).map_err(Fatal::from)?;
@@ -255,16 +261,26 @@ impl Conn {
         Ok(())
     }
 
-    /// Queues one message on the WebSocket without flushing it, so a burst of
-    /// frames costs one write.
-    async fn feed(&mut self, frame: Vec<u8>) -> bool {
-        let mut bytes = Vec::with_capacity(frame.len() + codec::PREFACE.len());
-        if !self.greeted {
-            bytes.extend_from_slice(codec::PREFACE);
+    /// Queues one already-encoded frame on the WebSocket without flushing it, so
+    /// a burst of frames costs one write.
+    ///
+    /// The frame is handed over by ownership, not copied in here: the sink takes
+    /// `Bytes`, copies once into its own write buffer and drops it, and a pooled
+    /// frame goes back to its free list on that drop.
+    async fn feed(&mut self, frame: Bytes) -> bool {
+        let message = if self.greeted {
+            Message::binary(frame)
+        } else {
+            // §2.1: the preface is the first bytes of the stream *inside* the
+            // first binary message, so that message carries it ahead of the
+            // first frame. One copy, once per carrier.
             self.greeted = true;
-        }
-        bytes.extend_from_slice(&frame);
-        self.ws.feed(Message::binary(bytes)).await.is_ok()
+            let mut first = Vec::with_capacity(codec::PREFACE.len() + frame.len());
+            first.extend_from_slice(codec::PREFACE);
+            first.extend_from_slice(&frame);
+            Message::binary(first)
+        };
+        self.ws.feed(message).await.is_ok()
     }
 
     async fn flush(&mut self) -> bool {
@@ -274,7 +290,7 @@ impl Conn {
     /// §2.1: the preface is the first bytes of the stream, inside the first binary
     /// message — and an `ERROR` before any `HELLO` is still the first one.
     pub async fn write(&mut self, frame: Vec<u8>) -> bool {
-        self.feed(frame).await && self.flush().await
+        self.feed(Bytes::from(frame)).await && self.flush().await
     }
 
     async fn fail(&mut self, code: u16, reason: &str) {

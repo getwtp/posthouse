@@ -14,6 +14,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 
 use crate::carrier::{CarrierChannel, Conn};
 use crate::config::{Config, CARRIER_QUEUE};
+use crate::pool::Pool;
 use crate::session::Sessions;
 
 pub struct Server {
@@ -100,6 +101,7 @@ impl Server {
                 tx,
                 last_stream: slot.last_stream,
                 streams: slot.streams,
+                frames: Pool::new(),
             },
         );
         conn.run().await;

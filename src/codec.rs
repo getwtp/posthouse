@@ -16,17 +16,20 @@ pub const PREFACE: &[u8; 8] = frame::PREFACE;
 /// §12 bounds a reason at 128 bytes; cut, and never mid-character.
 const MAX_REASON: usize = 128;
 
-pub struct Frame {
+/// One frame borrowed out of the message it arrived in: a payload is copied
+/// once, by whoever needs to own it, and never here.
+#[derive(Clone, Copy)]
+pub struct Frame<'a> {
     pub kind: u8,
     pub flags: u8,
     pub stream: u32,
-    pub payload: Vec<u8>,
+    pub payload: &'a [u8],
 }
 
 /// Decodes every whole frame in one carrier message. A frame split across two
 /// messages is not something the relay accepts: `www` clients coalesce, never
 /// fragment, and `parse_frame` reports truncation either way.
-pub fn decode_message(buf: &[u8], max_frame: u32) -> Result<Vec<Frame>> {
+pub fn decode_message(buf: &[u8], max_frame: u32) -> Result<Vec<Frame<'_>>> {
     let mut out = Vec::new();
     let mut offset = 0usize;
     while offset < buf.len() {
@@ -36,7 +39,7 @@ pub fn decode_message(buf: &[u8], max_frame: u32) -> Result<Vec<Frame>> {
             kind: f.kind,
             flags: f.flags,
             stream: f.stream,
-            payload: f.payload.to_vec(),
+            payload: f.payload,
         });
         offset += used;
     }
@@ -57,16 +60,17 @@ fn put_string(out: &mut Vec<u8>, text: &str) {
     out.extend_from_slice(bytes);
 }
 
-pub fn data(stream: u32, payload: &[u8], fin: bool) -> Vec<u8> {
-    let mut out = Vec::with_capacity(payload.len() + 8);
+/// Encodes one `DATA` frame into a buffer the caller owns and recycles, so a
+/// stream pays one copy per frame and no allocation.
+pub fn data_into(out: &mut Vec<u8>, stream: u32, payload: &[u8], fin: bool) {
+    out.clear();
     frame::put_frame(
-        &mut out,
+        out,
         frame::DATA,
         if fin { frame::FIN_FLAG } else { 0 },
         stream,
         payload,
     );
-    out
 }
 
 pub fn window(stream: u32, increment: u32) -> Vec<u8> {
@@ -195,4 +199,56 @@ pub fn frames(bytes: &[u8], max_frame: u32) -> Result<Vec<WireFrame<'_>>> {
         offset += used;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_encoded_into_a_reused_buffer_is_the_same_frame() {
+        let payload = [7u8; 300];
+        let mut reused = Vec::with_capacity(1024);
+        data_into(&mut reused, 5, &payload, false);
+        let fresh = {
+            let mut out = Vec::with_capacity(payload.len() + 8);
+            frame::put_frame(&mut out, frame::DATA, 0, 5, &payload);
+            out
+        };
+        assert_eq!(
+            reused, fresh,
+            "the recycled buffer must hold the same frame"
+        );
+
+        // Encoding a second, shorter frame into the same buffer replaces it
+        // completely rather than appending.
+        data_into(&mut reused, 5, &payload[..10], true);
+        let mut expected = Vec::new();
+        frame::put_frame(
+            &mut expected,
+            frame::DATA,
+            frame::FIN_FLAG,
+            5,
+            &payload[..10],
+        );
+        assert_eq!(reused, expected);
+    }
+
+    #[test]
+    fn frames_decode_borrowing_the_message_they_arrived_in() {
+        let mut message = Vec::new();
+        frame::put_frame(&mut message, frame::DATA, 0, 1, &[1, 2, 3]);
+        frame::put_frame(&mut message, frame::FIN, 0, 1, &[]);
+        let frames = decode_message(&message, 65536).expect("decode");
+        assert_eq!(frames.len(), 2);
+        let first = &frames[0];
+        let start = message.as_ptr() as usize;
+        let borrowed = first.payload.as_ptr() as usize;
+        assert!(
+            (start..start + message.len()).contains(&borrowed),
+            "a payload must be a slice of the message, not a copy"
+        );
+        assert_eq!(first.payload, &[1, 2, 3]);
+        assert_eq!(frames[1].kind, frame::FIN);
+    }
 }

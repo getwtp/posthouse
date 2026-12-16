@@ -52,6 +52,7 @@ Deliberately **not** here, and not advertised in any capability list:
 | `src/carrier/` | One carrier: handshake, frame dispatch, idle timeout. |
 | `src/forward.rs` | One stream: dial, forward under both windows, end. |
 | `src/window.rs` | A byte ledger with a waker — used for both windows. |
+| `src/pool.rs` | Reusable frame buffers, recycled through the WebSocket sink. |
 | `src/server.rs` | Listener, subprotocol-required upgrade, per-IP cap. |
 | `src/bin/client.rs` | `relayd-client`: the `wtp` crate's client, for interop. |
 | `test/` | Address parity table, interop, soak. |
@@ -66,12 +67,30 @@ one, what it buys, and what happens without it:
 |---|---|---|
 | `wtp` (git tag `v1.5.1`) | The wire codec, the frame constants and the v1/v2 `HELLO`/caps/CONNECT codecs — this crate reimplements none of them. | Vendor `wtp`'s `frame`/`wire` modules into this crate. That is a fork of the contract, so the alternative is worse: the relay would stop being provably the same wire. |
 | `tokio` (`rt-multi-thread`, `net`, `sync`, `time`, `io-util`) | One task per carrier and one per stream over epoll/IOCP, bounded channels as the backpressure primitive, timers for idle and grace. | Thread per carrier plus thread per stream with blocking sockets: the same state machine, roughly 2 threads per stream, no epoll; viable to a few hundred streams and more memory per stream (8 MiB stacks unless tuned). |
-| `tokio-tungstenite` | The WebSocket server handshake (SHA-1 accept key, subprotocol selection) and RFC 6455 framing. | ~150 lines of handshake plus our own framing; it is the part of a WebSocket that is easiest to get subtly wrong, which is why it is a dependency rather than code. |
+| `tokio-tungstenite` | The WebSocket server handshake (SHA-1 accept key, subprotocol selection), RFC 6455 framing, and the `Bytes` its messages are made of — a pooled frame reaches the sink through `Bytes::from_owner` and comes back when the sink drops it. | ~150 lines of handshake plus our own framing; it is the part of a WebSocket that is easiest to get subtly wrong, which is why it is a dependency rather than code. |
 | `futures-util` (`sink`) | `Sink`/`Stream` combinators used by `tokio-tungstenite`. | Comes with `tokio-tungstenite`'s API; no real alternative. |
 | `getrandom` | 16-byte session tokens from the OS CSPRNG (§8.4). | `/dev/urandom` on unix, `RtlGenRandom` on Windows. If randomness fails, the relay sends no token and the next attach starts a fresh session (fail closed). |
 
 Test-only: `serde_json`, to read `spec/vectors.json` in `tests/vectors.rs`. It is
 not on the data path.
+
+## The data path, and where the copies are
+
+A byte read from an origin socket reaches the WebSocket as one `DATA` frame, and
+the relay's job is to do nothing else with it:
+
+| Hop | What happens | Copies |
+|---|---|---|
+| origin socket → read buffer | One `read` of up to `CHUNK` | kernel → user, once |
+| read buffer → frame | `wtp::frame::put_frame` into a buffer from `pool` | one, into a warm block |
+| stream → carrier | the frame's `Bytes` moves down a bounded channel | none |
+| carrier → WebSocket sink | `Message::binary` takes the `Bytes` by ownership; tungstenite copies it into its own write buffer and drops it, returning the block to the pool | one, into a buffer that is already 128 KiB and resident |
+| WebSocket sink → socket | tungstenite writes its buffer | user → kernel, once |
+
+So the two kernel copies are the floor for a TCP-in/TCP-out relay, and the two
+user copies behind them are the only framed ones. `wtp` remains the only thing
+that decides what the frame bytes are: the pool decides where they are written,
+never what.
 
 ## Bounded memory, as numbers
 
@@ -80,6 +99,7 @@ Every queue is a fixed cap; nothing grows per frame or per stream.
 | What | Cap | Why that number |
 |---|---|---|
 | Read buffer per stream | 64 KiB (`CHUNK`) | One maximum frame. |
+| Frame buffers per carrier | 64 × 64 KiB = 4 MiB (`FRAME_POOL`) | Recycled, not retained: a frame is encoded into a warm block and the sink gives it back on drop, so the steady state is bounded by what is in flight. |
 | Inbound `DATA` queued per stream | 4 × 64 KiB = 256 KiB (`STREAM_QUEUE`) | Exactly one stream receive window, so a stream cannot hold more than the credit it was granted. |
 | Outbound frames queued per carrier | 128 × 64 KiB = 8 MiB (`CARRIER_QUEUE`) | The sending side's buffer, drained to the WebSocket; the carrier's own send window bounds what can be in flight past it. |
 | Streams per carrier | 256 by default (§11), and the client's own `max_streams` if smaller | Negotiated per carrier. |
@@ -88,7 +108,8 @@ Every queue is a fixed cap; nothing grows per frame or per stream.
 | Retained stream state after a carrier loss | none | No `stream-resume` in this build: a lost carrier loses its streams, so there is no replay buffer or retained table to bound. |
 
 Worst case per session with defaults: 256 streams × (256 KiB inbound + 64 KiB read
-+ 64 KiB frame in hand) ≈ 96 MiB, plus 4 carriers × 8 MiB queued ≈ 128 MiB total.
++ 64 KiB frame in hand) ≈ 96 MiB, plus 4 carriers × (8 MiB queued + 4 MiB pooled
+frames) ≈ 144 MiB total.
 That is the ceiling; the soak measured 15.6 MiB because a transfer that is
 flowing never has every queue full at once.
 

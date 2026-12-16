@@ -11,12 +11,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Bytes;
 use wtp::wire::caps::Cap;
 use wtp::wire::VERSION_V2;
 use wtp::{code, Error};
 
 use crate::config::{Config, STREAM_QUEUE};
 use crate::negotiate::{advertised_carriers, session_caps_key};
+use crate::pool::Reusable;
 use crate::window::Window;
 
 pub type CarrierId = u64;
@@ -25,7 +27,7 @@ pub type StreamId = u32;
 /// What a carrier hands its stream's socket task.
 #[derive(Debug)]
 pub enum StreamCtl {
-    Data(Vec<u8>),
+    Data(Reusable),
     Fin,
     Reset,
 }
@@ -57,13 +59,13 @@ pub struct StreamSlot {
 /// may name in `GOAWAY`.
 #[derive(Clone)]
 pub struct CarrierSlot {
-    pub tx: mpsc::Sender<Vec<u8>>,
+    pub tx: mpsc::Sender<Bytes>,
     pub last_stream: Arc<AtomicUsize>,
     pub streams: Arc<AtomicUsize>,
 }
 
 impl CarrierSlot {
-    pub fn new(tx: mpsc::Sender<Vec<u8>>) -> Self {
+    pub fn new(tx: mpsc::Sender<Bytes>) -> Self {
         Self {
             tx,
             last_stream: Arc::new(AtomicUsize::new(0)),

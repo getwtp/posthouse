@@ -65,7 +65,7 @@ fn hello_v2_round_trips_through_the_version_two_encoding() {
             1 => Encoding::V1,
             _ => Encoding::V2,
         };
-        let decoded = hello::decode(&frames[0].payload, encoding).expect("hello");
+        let decoded = hello::decode(frames[0].payload, encoding).expect("hello");
         assert_eq!(
             decoded.version,
             vector["version"].as_u64().expect("version") as u16
@@ -136,7 +136,7 @@ fn connect_udp_keeps_all_sixteen_ip_bytes() {
     let vector = &spec["v2"]["connect"];
     let bytes = hex(vector["hex"].as_str().expect("hex"));
     let frames = codec::decode_message(&bytes, 65_536).expect("decode");
-    let request = connect::parse(&frames[0].payload).expect("connect");
+    let request = connect::parse(frames[0].payload).expect("connect");
     assert_eq!(request.proto, connect::UDP);
     assert_eq!(request.port, 443);
     assert_eq!(request.ip().expect("ip option").len(), 16);
@@ -154,7 +154,7 @@ fn resume_vectors_decode_and_the_impossible_offset_is_detected() {
     for vector in spec["v2"]["resume"].as_array().expect("resume") {
         let bytes = hex(vector["hex"].as_str().expect("hex"));
         let frames = codec::decode_message(&bytes, 65_536).expect("decode");
-        let entries = resume::decode(&frames[0].payload).expect("resume");
+        let entries = resume::decode(frames[0].payload).expect("resume");
         assert_eq!(
             entries.len(),
             vector["count"].as_u64().expect("count") as usize

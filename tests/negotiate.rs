@@ -96,13 +96,13 @@ fn the_frames_the_relay_writes_decode_the_way_the_vectors_say() {
     let window = codec::window(7, 65536);
     assert_eq!(window, vec![0x04, 0x00, 0x07, 0x04, 0x00, 0x00, 0x01, 0x00]);
 
-    let frames = codec::decode_message(&codec::error(code::THROTTLED, "retry-after=60"), 65_536)
-        .expect("decode");
+    let error = codec::error(code::THROTTLED, "retry-after=60");
+    let frames = codec::decode_message(&error, 65_536).expect("decode");
     assert_eq!(frames[0].kind, wtp::frame::ERROR);
     assert_eq!(&frames[0].payload[..2], &[0x03, 0x01]);
 
     let frames = codec::decode_message(&reset, 65_536).expect("decode");
-    let (code_value, reason) = codec::decode_reset(&frames[0].payload);
+    let (code_value, reason) = codec::decode_reset(frames[0].payload);
     assert_eq!(code_value, code::BLOCKED_BY_POLICY);
     assert_eq!(reason, "");
 }

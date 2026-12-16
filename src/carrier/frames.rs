@@ -3,7 +3,7 @@
 
 use std::sync::atomic::Ordering;
 
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Bytes, Message};
 use wtp::code::*;
 use wtp::frame::{self as wf, FIN_FLAG};
 use wtp::wire::VERSION_V2;
@@ -19,12 +19,15 @@ const WINDOW_CEILING: u64 = 0x7fff_ffff;
 
 impl Conn {
     pub async fn on_message(&mut self, message: Message) -> Result<(), Fatal> {
-        let bytes = match message {
-            Message::Binary(bytes) => bytes.to_vec(),
+        let bytes: Bytes = match message {
+            Message::Binary(bytes) => bytes,
             Message::Close(_) => return Ok(()),
             Message::Ping(_) | Message::Pong(_) => return Ok(()),
             _ => return Err(Fatal::new(PROTOCOL_VIOLATION, "text frame")),
         };
+        // Decoded straight out of the message the carrier read: no copy of the
+        // message and no copy per frame, only the one copy a `DATA` payload
+        // needs to own itself.
         let frames = codec::decode_message(&bytes, self.cfg.max_frame)?;
         for frame in frames {
             self.on_frame(frame).await?;
@@ -32,7 +35,7 @@ impl Conn {
         Ok(())
     }
 
-    async fn on_frame(&mut self, f: codec::Frame) -> Result<(), Fatal> {
+    async fn on_frame(&mut self, f: codec::Frame<'_>) -> Result<(), Fatal> {
         let v2 = self.version >= VERSION_V2;
         match f.kind {
             wf::CONNECT => self.on_connect(f).await,
@@ -41,7 +44,7 @@ impl Conn {
             wf::FIN => self.on_fin(f.stream).await,
             wf::RESET => self.on_reset(f).await,
             wf::PING => {
-                self.write(codec::pong(&f.payload)).await;
+                self.write(codec::pong(f.payload)).await;
                 Ok(())
             }
             wf::PONG => Ok(()),
@@ -85,9 +88,9 @@ impl Conn {
         }
     }
 
-    async fn on_connect(&mut self, f: codec::Frame) -> Result<(), Fatal> {
+    async fn on_connect(&mut self, f: codec::Frame<'_>) -> Result<(), Fatal> {
         let session = self.session.clone().expect("attached");
-        let req = wtp::wire::connect::parse(&f.payload)?;
+        let req = wtp::wire::connect::parse(f.payload)?;
         let id = f.stream;
         let limits = OpenStream {
             max_streams: self.limits.max_streams as usize,
@@ -154,6 +157,7 @@ impl Conn {
             port: req.port,
             session,
             carrier_tx: self.carrier_tx.clone(),
+            frames: self.frames.clone(),
             carrier_window: self.send_window.clone(),
             slot: opened.slot,
             ctl: opened.ctl,
@@ -162,7 +166,7 @@ impl Conn {
         Ok(())
     }
 
-    async fn on_data(&mut self, f: codec::Frame) -> Result<(), Fatal> {
+    async fn on_data(&mut self, f: codec::Frame<'_>) -> Result<(), Fatal> {
         let session = self.session.clone().expect("attached");
         let slot = match session.lookup(self.id, f.stream) {
             Lookup::Missing => {
@@ -193,7 +197,9 @@ impl Conn {
         for grant in grants {
             self.write(grant).await;
         }
-        if slot.ctl.send(StreamCtl::Data(f.payload)).await.is_err() {
+        let mut payload = self.frames.take();
+        payload.extend_from_slice(f.payload);
+        if slot.ctl.send(StreamCtl::Data(payload)).await.is_err() {
             session.end_stream(f.stream);
             return Ok(());
         }
@@ -244,8 +250,8 @@ impl Conn {
         Ok(windows)
     }
 
-    async fn on_window(&mut self, f: codec::Frame) -> Result<(), Fatal> {
-        let increment = codec::decode_window(&f.payload)?;
+    async fn on_window(&mut self, f: codec::Frame<'_>) -> Result<(), Fatal> {
+        let increment = codec::decode_window(f.payload)?;
         if f.stream == 0 {
             // §9.3: stream 0 cannot be reset, so passing the ceiling is a carrier
             // fault rather than a stream one.
@@ -294,7 +300,7 @@ impl Conn {
         let _ = slot.ctl.send(StreamCtl::Fin).await;
     }
 
-    async fn on_reset(&mut self, f: codec::Frame) -> Result<(), Fatal> {
+    async fn on_reset(&mut self, f: codec::Frame<'_>) -> Result<(), Fatal> {
         let session = self.session.clone().expect("attached");
         match session.lookup(self.id, f.stream) {
             Lookup::Missing => Ok(()),
@@ -313,8 +319,8 @@ impl Conn {
         }
     }
 
-    async fn on_resolve(&mut self, payload: Vec<u8>) {
-        let Ok((id, host)) = codec::decode_resolve(&payload) else {
+    async fn on_resolve(&mut self, payload: &[u8]) {
+        let Ok((id, host)) = codec::decode_resolve(payload) else {
             return;
         };
         let tx = self.carrier_tx.clone();
@@ -332,7 +338,7 @@ impl Conn {
                 }
                 Err(_) => codec::resolved(id, 1, &[]),
             };
-            let _ = tx.send(frame).await;
+            let _ = tx.send(frame.into()).await;
         });
     }
 }

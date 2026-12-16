@@ -11,6 +11,11 @@ pub const CHUNK: usize = 64 * 1024;
 /// carrier's outbound ceiling.
 pub const CARRIER_QUEUE: usize = 128;
 
+/// Frame buffers one carrier keeps for reuse (`pool::Pool`). With [`CHUNK`]
+/// payloads this is the warm working set a carrier recycles instead of asking
+/// the allocator for a new block per frame.
+pub const FRAME_POOL: usize = 64;
+
 /// Inbound `DATA` frames queued for one stream's socket writer before the
 /// carrier stops reading. With [`CHUNK`] these are exactly one receive window,
 /// so a stream can never hold more than the credit it was granted.

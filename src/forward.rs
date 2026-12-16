@@ -11,11 +11,13 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Bytes;
 use wtp::code::*;
 
 use crate::address;
 use crate::codec;
 use crate::config::{Config, CHUNK};
+use crate::pool::{Pool, Reusable};
 use crate::session::{CarrierId, Session, StreamCtl, StreamId, StreamSlot};
 use crate::window::Window;
 
@@ -32,7 +34,9 @@ pub struct Stream {
     pub target: Target,
     pub port: u16,
     pub session: Arc<Session>,
-    pub carrier_tx: mpsc::Sender<Vec<u8>>,
+    pub carrier_tx: mpsc::Sender<Bytes>,
+    /// The carrier's frame buffers, so a frame is encoded into a warm block.
+    pub frames: Arc<Pool>,
     pub carrier_window: Arc<Window>,
     pub slot: StreamSlot,
     pub ctl: mpsc::Receiver<StreamCtl>,
@@ -176,8 +180,10 @@ async fn forward(mut stream: Stream, socket: TcpStream) {
                     if take == 0 {
                         break;
                     }
-                    let frame = codec::data(stream.id, &buf[offset..offset + take], false);
-                    if !send(&stream.carrier_tx, frame).await {
+                    let mut frame = stream.frames.take();
+                    codec::data_into(&mut frame, stream.id, &buf[offset..offset + take], false);
+                    let ok = send_frame(&stream.carrier_tx, frame).await;
+                    if !ok {
                         break;
                     }
                     stream.session.add_bytes_out(take as u64);
@@ -215,8 +221,14 @@ async fn take_credit(stream: &Arc<Window>, carrier: &Arc<Window>, want: u32) -> 
 }
 
 /// `false` when the carrier is gone, which is this stream's cue to stop.
-async fn send(tx: &mpsc::Sender<Vec<u8>>, frame: Vec<u8>) -> bool {
-    tx.send(frame).await.is_ok()
+async fn send(tx: &mpsc::Sender<Bytes>, frame: Vec<u8>) -> bool {
+    tx.send(Bytes::from(frame)).await.is_ok()
+}
+
+/// The same for a frame encoded into a pooled buffer: the sink owns it from
+/// here, and it returns to the pool when the sink is done with it.
+async fn send_frame(tx: &mpsc::Sender<Bytes>, frame: Reusable) -> bool {
+    tx.send(Bytes::from_owner(frame)).await.is_ok()
 }
 
 fn socket_code(err: &std::io::Error) -> u16 {

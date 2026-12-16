@@ -21,6 +21,10 @@ fn payload_at(index: usize) -> u8 {
     (index.wrapping_mul(131).wrapping_add(7) & 0xff) as u8
 }
 
+/// The payload's period: `payload_at` depends on the index, and 64 KiB is the
+/// largest frame the relay sends.
+const CHUNK: usize = 64 * 1024;
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -70,7 +74,13 @@ async fn main() {
         assert_eq!(version, want, "negotiated version");
     }
 
-    let payload: Vec<u8> = (0..bytes).map(payload_at).collect();
+    // The payload repeats with a 64 KiB period, so one period is the whole
+    // expectation: every byte is still checked, by slice compare rather than a
+    // call per byte, and the client holds no copy of the stream.
+    let pattern: Vec<u8> = (0..CHUNK).map(payload_at).collect();
+    let payload: &[u8] = &pattern;
+    // What each stream moves, and what the check therefore runs to.
+    let total = bytes;
     let mut open: Vec<(StreamId, usize, usize)> = Vec::new();
     for _ in 0..streams {
         let id = client
@@ -98,8 +108,17 @@ async fn main() {
                         let Some(entry) = open.iter_mut().find(|(sid, _, _)| *sid == id) else {
                             continue;
                         };
-                        for (offset, byte) in buf[..n].iter().enumerate() {
-                            assert_eq!(*byte, payload_at(entry.1 + offset), "byte {id} mismatch");
+                        let mut done = 0;
+                        while done < n {
+                            let at = (entry.1 + done) % CHUNK;
+                            let take = (CHUNK - at).min(n - done);
+                            assert_eq!(
+                                &buf[done..done + take],
+                                &payload[at..at + take],
+                                "bytes {id} differ at {}",
+                                entry.1 + done
+                            );
+                            done += take;
                         }
                         entry.1 += n;
                     }
@@ -113,15 +132,17 @@ async fn main() {
         for (id, _, _) in &open {
             if !read_only && !written.contains(id) {
                 let mut offset = 0;
-                while offset < payload.len() {
-                    offset += client.write(*id, &payload[offset..]).expect("write");
+                while offset < total {
+                    let at = offset % CHUNK;
+                    let take = (CHUNK - at).min(total - offset);
+                    offset += client.write(*id, &payload[at..at + take]).expect("write");
                 }
                 client.fin(*id).expect("fin");
                 written.push(*id);
             }
         }
 
-        open.retain(|(_, got, _)| *got < payload.len());
+        open.retain(|(_, got, _)| *got < total);
         flush(&mut client, &mut ws).await;
     }
 
