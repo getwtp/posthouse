@@ -41,10 +41,7 @@ Serves, completely:
   table that makes that grace window worth having — and, for UDP, its
   own port allowlist, the association cap, per-association and per-session rates,
   an outbound rate, and the association idle timeout.
-
-Deliberately **not** here, and not advertised in any capability list:
-
-- Stream resumption (A5's second half) is here, behind its own capability: on a
+- **Stream resumption** (A5's second half), behind its own capability: on a
   session where both sides advertise `stream-resume`, a carrier that dies
   mid-transfer does not take its streams with it. Each stream keeps its received
   and sent offsets, a bounded replay buffer of the bytes the client has not
@@ -56,7 +53,7 @@ Deliberately **not** here, and not advertised in any capability list:
   streams move only after it has answered. Bytes below the offset the client
   reports are never re-sent; an offset it cannot have (`> sent`) is
   `PROTOCOL_VIOLATION` on that stream, and one whose bytes are gone is `INTERNAL`.
-- Session resumption is the other half of A5: a `HELLO` response
+- **Session resumption**, the other half of A5: a `HELLO` response
   issues a rotating single-use token, `session-resume` is advertised when
   `session_resume` is on (it can be turned off, and then neither the capability
   nor a token is sent), and a session keeps its identity, its quota counters, its
@@ -68,14 +65,18 @@ Deliberately **not** here, and not advertised in any capability list:
   oldest stream goes first when either is reached.
 - On a **WebSocket** carrier, `DATAGRAM` and `CONNECT proto = 2` are refused with
   `RESET`/`BLOCKED_BY_POLICY` and the session survives — there is no datagram
-  channel on a transport that retransmits everything (§5.3).
-  `session-resume` is advertised because the token chain works — including
-  across carriers — while `stream-resume` never is, because `RESUME`/`RESUMED`
-  are unimplemented. Carrier value `4` (`webtransport-datagrams`) is advertised
-  with `carrier = 3` when the endpoint serves datagrams, and
-  `datagram-reliability` rides only on the carrier that really carries them.
+  channel on a transport that retransmits everything (§5.3). Carrier value `4`
+  (`webtransport-datagrams`) is advertised with `carrier = 3` when the endpoint
+  serves datagrams, and `datagram-reliability` rides only on the carrier that
+  really carries them.
+
+Deliberately **not** here, and not advertised in any capability list:
+
 - Per-destination pacing beyond the scheduler in `sched` (A4's adaptive
-  controller), and resumption of any kind (A5).
+  controller).
+- A `RESUME` handshake on the WebTransport carrier driven by an in-tree client:
+  the relay handles it, the WebTransport test client does not send one yet (see
+  [docs/interop-matrix.md](../docs/interop-matrix.md) for the cell and its owner).
 - Raw TCP carriers (value `2`), which are reserved by the draft.
 - Any HTTP knowledge. The relay forwards bytes and cannot read them.
 
