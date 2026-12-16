@@ -51,6 +51,16 @@ pub struct Config {
     pub max_carriers_per_session: usize,
     /// How long a session outlives its last carrier waiting for a reattach (§8.4).
     pub session_grace: Duration,
+    /// Whether this relay keeps a session across its carriers and advertises
+    /// `session-resume` (§3.5). Off means a dropped carrier ends its streams
+    /// and the session goes with it, exactly as a v1 connection does.
+    pub session_resume: bool,
+    /// Streams one session may keep after their carrier went away (§8.4). The
+    /// oldest goes first when it is reached.
+    pub retained_streams: usize,
+    /// Bytes one session may keep for those streams. Clamped to what the
+    /// windows could ever put there; see [`Config::retained_byte_cap`].
+    pub retained_bytes: usize,
     /// Live sessions the relay will hold. Bounds the token table.
     pub max_sessions: usize,
     /// Bytes one carrier writes ahead of the socket's drain (draft 02 §9).
@@ -106,6 +116,15 @@ impl Default for Config {
             max_version: wtp::VERSION_MAX,
             max_carriers_per_session: 4,
             session_grace: Duration::from_secs(30),
+            session_resume: true,
+            // A page opens a handful of streams at once and reattaches one
+            // carrier, so 64 is above any real resume and far below the carrier's
+            // own stream limit.
+            retained_streams: 64,
+            // One session window: the most one carrier could have in flight in
+            // one direction (§9.3), which is the natural size for what a session
+            // keeps for a reattach.
+            retained_bytes: 1 << 23,
             max_sessions: 4096,
             burst_bytes: BURST_BYTES,
             priority: true,
@@ -152,5 +171,16 @@ impl Config {
             None => true,
             Some(ports) => ports.contains(&port),
         }
+    }
+
+    /// §8.4's byte cap: the relay's number, clamped to what the negotiated
+    /// windows could ever put there — a stream cannot retain more than one
+    /// stream window of uncollected bytes (§7.4, §9.4).
+    pub fn retained_byte_cap(&self) -> usize {
+        crate::retain::Retention::byte_cap(
+            self.retained_bytes,
+            self.retained_streams,
+            self.init_stream_window,
+        )
     }
 }

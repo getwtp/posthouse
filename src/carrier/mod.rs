@@ -354,6 +354,7 @@ impl Conn {
                     accept_datagram > 0
                 },
                 datagram_channel: accept_datagram > 0,
+                session_resume: self.cfg.session_resume,
             }),
         };
         let encoding = if version >= VERSION_V2 {

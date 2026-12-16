@@ -43,6 +43,18 @@ fn main() {
     if let Some(value) = flag("grace-ms").and_then(|v| v.parse().ok()) {
         cfg.session_grace = Duration::from_millis(value);
     }
+    // A5's retention budgets: what a session keeps for a reattach, and for how
+    // long. `--session-resume=off` turns the capability and the grace window
+    // off together, so a relay never advertises a session it would not keep.
+    if flag("session-resume").as_deref() == Some("off") {
+        cfg.session_resume = false;
+    }
+    if let Some(value) = flag("retained-streams").and_then(|v| v.parse().ok()) {
+        cfg.retained_streams = value;
+    }
+    if let Some(value) = flag("retained-bytes").and_then(|v| v.parse().ok()) {
+        cfg.retained_bytes = value;
+    }
     if let Some(value) = flag("max-conn-per-ip").and_then(|v| v.parse().ok()) {
         cfg.max_connections_per_ip = value;
     }

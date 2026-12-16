@@ -37,7 +37,8 @@ Serves, completely:
   are advertised only where a datagram channel really exists.
 - **The Node relay's policy**: port allowlist, egress checks against the same
   reserved ranges, per-carrier stream limit, idle timeout, per-IP carrier cap,
-  session byte quota, carrier cap per session, session grace — and, for UDP, its
+  session byte quota, carrier cap per session, session grace and the retained
+  table that makes that grace window worth having — and, for UDP, its
   own port allowlist, the association cap, per-association and per-session rates,
   an outbound rate, and the association idle timeout.
 
@@ -45,6 +46,16 @@ Deliberately **not** here, and not advertised in any capability list:
 
 - Stream resumption and multipath (A5). A `RESUME` gets
   `ERROR`/`PROTOCOL_VIOLATION`, and `stream-resume` is never advertised.
+- Session resumption is the half of A5 that ships here: a `HELLO` response
+  issues a rotating single-use token, `session-resume` is advertised when
+  `session_resume` is on (it can be turned off, and then neither the capability
+  nor a token is sent), and a session keeps its identity, its quota counters, its
+  id space and a bounded table of the streams that were pinned to the carrier it
+  lost. A token that is invalid, expired, replayed or presented from another
+  address grants none of that: the `HELLO` is answered normally and a fresh
+  session starts, with no reason given. The retained table is bounded by
+  `retained_streams` and a byte cap sized by the negotiated windows, and the
+  oldest stream goes first when either is reached.
 - On a **WebSocket** carrier, `DATAGRAM` and `CONNECT proto = 2` are refused with
   `RESET`/`BLOCKED_BY_POLICY` and the session survives — there is no datagram
   channel on a transport that retransmits everything (§5.3).
@@ -129,7 +140,7 @@ Every queue is a fixed cap; nothing grows per frame or per stream.
 | Streams per carrier | 256 by default (§11), and the client's own `max_streams` if smaller | Negotiated per carrier. |
 | Carriers per session | 4 | Policy, not negotiated (§8.1). |
 | Sessions | 4096, then `ERROR`/`THROTTLED` | Bounds the token table. |
-| Retained stream state after a carrier loss | none | No `stream-resume` in this build: a lost carrier loses its streams, so there is no replay buffer or retained table to bound. |
+| Retained streams after a carrier loss | 64 streams and 8 MiB per session (`retained_streams`, `retained_bytes`, the latter clamped to `streams × init_stream_window`) | §8.4's budgets. A retained entry is a record, not a stream: no socket, no task, no queued bytes, so this table costs tens of bytes a stream until `stream-resume` gives it a replay buffer to spend the byte cap on. |
 | Data queued per WebTransport stream | 4 × 16 KiB frames (`STREAM_QUEUE`) | One stream's writer queue. A client that stops reading one stream fills it and the scheduler moves on; its WTP window (256 KiB) bounds the rest. |
 | Stream control frames per WebTransport stream | unbounded, one per `WINDOW`/`FIN`/`RESET` | A `WINDOW` is issued at most once per half-window of arrivals and its queue drains with the writer, so this holds a handful of small frames. It is separate from the data queue on purpose: a grant must never be dropped. |
 | Parked WebTransport streams per carrier | 256 (`max_streams`), a stream waiting for its `CONNECT` counts | A client that opens streams it never uses cannot cost more than this. |

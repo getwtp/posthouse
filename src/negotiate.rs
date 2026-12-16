@@ -53,18 +53,15 @@ pub struct Caps {
     pub datagrams: bool,
     /// This carrier carries datagrams itself.
     pub datagram_channel: bool,
+    /// `session-resume`: this relay keeps a session across its carriers (§8.4).
+    pub session_resume: bool,
 }
 
 /// §3.5's registry as this relay answers it. `carrier` and `resolve` are what a
-/// v1 client already sees; `session-resume` is the one v2 feature this build
-/// serves, because a session survives the carriers it is attached through
-/// (§8.4). `stream-resume` is deliberately absent: `RESUME`/`RESUMED` are not
-/// implemented, so advertising it would promise a stream survives a carrier
-/// change and then drop it.
-/// §3.5's registry as this relay answers it. `carrier` and `resolve` are what a
-/// v1 client already sees; `session-resume` is the one v2 feature this build
-/// serves, because a session survives the carriers it is attached through
-/// (§8.4). `stream-resume` is deliberately absent: `RESUME`/`RESUMED` are not
+/// v1 client already sees. `session-resume` is advertised only where the relay
+/// really keeps a session across its carriers (§8.4) — a capability is a promise,
+/// and an old session the relay has already forgotten is not one it can keep.
+/// `stream-resume` is deliberately absent: `RESUME`/`RESUMED` are not
 /// implemented, so advertising it would promise a stream survives a carrier
 /// change and then drop it.
 pub fn server_caps(caps: Caps) -> Vec<Cap> {
@@ -97,7 +94,7 @@ pub fn server_caps(caps: Caps) -> Vec<Cap> {
     if caps.priority {
         out.push(Cap::new(caps::PRIORITY, false, &[1]));
     }
-    if v2 {
+    if v2 && caps.session_resume {
         out.push(Cap::new(caps::SESSION_RESUME, false, &[]));
     }
     out

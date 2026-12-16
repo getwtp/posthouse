@@ -25,6 +25,7 @@ pub mod forward;
 pub mod negotiate;
 pub mod pool;
 pub mod rate;
+pub mod retain;
 pub mod sched;
 pub mod server;
 pub mod session;

@@ -20,6 +20,7 @@ use crate::config::Config;
 use crate::negotiate::{advertised_carriers, session_caps_key};
 use crate::pool::Reusable;
 use crate::rate::Bucket;
+use crate::retain::{Retained, Retention};
 use crate::sched::Gate;
 use crate::window::Window;
 
@@ -170,6 +171,9 @@ struct Inner {
     version: u16,
     carriers: HashMap<CarrierId, CarrierSlot>,
     streams: HashMap<StreamId, StreamSlot>,
+    /// Streams whose carrier went away, kept for the grace window (§8.4) and
+    /// bounded by [`Config::retained_streams`] and [`Config::retained_byte_cap`].
+    retained: Retention,
     last_stream_id: u32,
     bytes_in: u64,
     bytes_out: u64,
@@ -219,6 +223,7 @@ pub enum Lookup {
 impl Session {
     fn new(id: u64, ip: IpAddr, version: u16, cfg: Arc<Config>) -> Self {
         let udp_ingress = Bucket::new(cfg.udp_session_rate, cfg.udp_session_burst);
+        let retained = Retention::new(cfg.retained_streams, cfg.retained_byte_cap());
         Self {
             id,
             ip,
@@ -229,6 +234,7 @@ impl Session {
                 version,
                 carriers: HashMap::new(),
                 streams: HashMap::new(),
+                retained,
                 last_stream_id: 0,
                 bytes_in: 0,
                 bytes_out: 0,
@@ -405,6 +411,28 @@ impl Session {
         self.inner.lock().expect("session").streams.len()
     }
 
+    /// §8.4: what the session is holding for the grace window, and what it costs.
+    pub fn retained_count(&self) -> usize {
+        self.inner.lock().expect("session").retained.len()
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        self.inner.lock().expect("session").retained.bytes()
+    }
+
+    pub fn retained_ids(&self) -> Vec<StreamId> {
+        self.inner.lock().expect("session").retained.ids()
+    }
+
+    pub fn retained(&self, id: StreamId) -> Option<Retained> {
+        self.inner
+            .lock()
+            .expect("session")
+            .retained
+            .get(id)
+            .copied()
+    }
+
     /// Counts bytes both ways, and reports a session that has spent its quota.
     pub fn add_bytes_in(&self, len: u64) -> bool {
         let mut inner = self.inner.lock().expect("session");
@@ -431,6 +459,7 @@ impl Session {
         inner.closed = true;
         inner.carriers.clear();
         inner.streams.clear();
+        inner.retained.clear();
         first
     }
 
@@ -495,7 +524,10 @@ impl Sessions {
             None
         };
         match existing {
-            Some(session) if !session.is_closed() => {
+            // §13: a token is bound to the identity, and the only identity a
+            // tokenless relay has is the address the session was authenticated
+            // from. A token presented from somewhere else is not that session's.
+            Some(session) if !session.is_closed() && session.ip == ip => {
                 session.join(carrier, slot, version, caps, kind)?;
                 self.rotate(&mut table, &session);
                 Ok(session)
@@ -512,7 +544,10 @@ impl Sessions {
                 let session = Arc::new(Session::new(id, ip, version, self.cfg.clone()));
                 session.join(carrier, slot, version, caps, kind)?;
                 table.sessions.insert(id, session.clone());
-                if version >= VERSION_V2 {
+                // §3.5.2: a token is only issued where `session-resume` is
+                // advertised — a chain that buys nothing is a chain the client
+                // would keep using.
+                if version >= VERSION_V2 && self.cfg.session_resume {
                     self.rotate(&mut table, &session);
                 }
                 Ok(session)
@@ -542,26 +577,51 @@ impl Sessions {
         token
     }
 
-    /// §8.2: a carrier is gone. Its streams go with it (§8.3 — a stream is pinned
-    /// to its carrier, and this build advertises no `stream-resume`), and when it
-    /// was the last one the session gets its grace window (§8.4).
+    /// §8.2, §8.4: a carrier is gone. Its streams go with it — this build
+    /// advertises no `stream-resume`, so nothing can be moved off a dead carrier
+    /// — but the session keeps what §8.4 lets it keep for the grace window: the
+    /// stream table it had, bounded in count and bytes, so a client that
+    /// reattaches finds its session rather than a fresh one. When the departed
+    /// carrier was the last one the session gets its grace window.
     pub fn detach(self: &Arc<Self>, session: &Arc<Session>, carrier: CarrierId) {
         let (empty, generation) = {
             let mut inner = session.inner.lock().expect("session");
             inner.carriers.remove(&carrier);
-            let pinned: Vec<StreamId> = inner
+            let pinned: Vec<(StreamId, StreamSlot)> = inner
                 .streams
                 .iter()
                 .filter(|(_, s)| s.carrier == carrier)
-                .map(|(id, _)| *id)
+                .map(|(id, slot)| (*id, slot.clone()))
                 .collect();
-            for id in pinned {
+            for (id, slot) in pinned {
                 inner.streams.remove(&id);
+                if self.cfg.session_resume {
+                    // The task behind this stream still holds an origin socket,
+                    // and its carrier's channel is gone, so it would sit idle
+                    // forever if nothing told it to stop. It is a retained
+                    // record now, not a live stream, so the socket ends too.
+                    let _ = slot.ctl.send(StreamCtl::Reset);
+                    inner.retained.insert(
+                        id,
+                        Retained {
+                            kind: slot.kind,
+                            client_fin: slot.recv_fin.load(Ordering::Relaxed),
+                            reset: Some(code::INTERNAL),
+                            buffered: 0,
+                        },
+                    );
+                }
             }
             inner.generation += 1;
             (inner.carriers.is_empty(), inner.generation)
         };
         if !empty || session.is_closed() {
+            return;
+        }
+        // §3.5.2: with `session-resume` off there is no grace window at all. A
+        // session is its carriers, so the last one leaving ends it.
+        if !self.cfg.session_resume {
+            self.end(session);
             return;
         }
         let sessions = Arc::clone(self);

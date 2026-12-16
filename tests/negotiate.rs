@@ -21,6 +21,7 @@ fn caps(version: u16) -> Caps {
         webtransport: true,
         datagrams: true,
         datagram_channel: true,
+        session_resume: true,
     }
 }
 
@@ -141,6 +142,24 @@ fn the_datagram_capabilities_travel_together_and_only_when_served() {
         .iter()
         .any(|c| c.id == CARRIER && c.value == [wtp::wire::caps::CARRIER_WEBTRANSPORT_DATAGRAM]));
     assert!(!ws_answer.iter().any(|c| c.id == DATAGRAM_RELIABILITY));
+}
+
+#[test]
+fn session_resume_is_advertised_only_by_a_relay_that_keeps_sessions() {
+    // §3.5.2: with the feature off the relay ends a session with its last
+    // carrier, so a token would buy nothing and the capability would be a lie.
+    assert!(!server_caps(Caps {
+        session_resume: false,
+        ..caps(VERSION_V2)
+    })
+    .iter()
+    .any(|c| c.id == SESSION_RESUME));
+    assert!(server_caps(caps(VERSION_V2))
+        .iter()
+        .any(|c| c.id == SESSION_RESUME));
+    // It is a session capability in version 2 only: a v1 peer is one
+    // connection, one session, one carrier (§2.3).
+    assert!(!server_caps(caps(1)).iter().any(|c| c.id == SESSION_RESUME));
 }
 
 #[test]
