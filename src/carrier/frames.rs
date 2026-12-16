@@ -14,14 +14,6 @@ use crate::codec;
 use crate::forward::{self, Target};
 use crate::session::{CarrierMsg, Lookup, OpenFailure, OpenStream, StreamCtl};
 
-/// The `WINDOW` frames one `DATA` arrival owes: one on the stream's channel for
-/// the stream's credit, and one on the control channel for stream 0's (§8.3).
-#[derive(Default)]
-struct Grants {
-    stream: Option<Vec<u8>>,
-    session: Option<Vec<u8>>,
-}
-
 /// §9.3: the ceiling both ledgers share.
 const WINDOW_CEILING: u64 = 0x7fff_ffff;
 
@@ -250,22 +242,21 @@ impl Conn {
         }
 
         let len = f.payload.len() as u32;
-        let grants = self.charge(f.stream, &slot, len)?;
+        self.debit(&slot, len)?;
         if !session.add_bytes_in(len as u64) {
             return Err(Fatal::new(
                 THROTTLED,
                 "retry-after=60 session quota exceeded",
             ));
         }
-        if let Some(grant) = grants.session {
-            self.write(grant).await;
-        }
-        if let Some(grant) = grants.stream {
-            self.write_ctl(f.stream, Bytes::from(grant)).await;
-        }
         let mut payload = self.frames.take();
         payload.extend_from_slice(f.payload);
-        if slot.ctl.send(StreamCtl::Data(payload)).await.is_err() {
+        // Handed over, never waited on: a stream whose socket task is slow must
+        // cost that stream its own credit and nothing else. The carrier is the
+        // task every stream's bytes are scheduled from, so a wait here is one
+        // stream stalling all of them. Credit for these bytes is paid when the
+        // origin has taken them (`CarrierMsg::Consumed`).
+        if slot.ctl.send(StreamCtl::Data(payload)).is_err() {
             session.end_stream(f.stream);
             return Ok(());
         }
@@ -275,47 +266,32 @@ impl Conn {
         Ok(())
     }
 
-    /// Charges one `DATA` arrival to both ledgers and returns the `WINDOW` frames
-    /// due: one for the stream and one for stream 0, because in v2 they travel on
-    /// different channels (§8.3). A half-consumed ledger is refilled: half of what
-    /// is *left*, never half of everything ever granted (draft 01 §7,
-    /// `docs/guide/testing.md`).
-    fn charge(
-        &self,
-        id: u32,
-        slot: &crate::session::StreamSlot,
-        len: u32,
-    ) -> Result<Grants, Fatal> {
-        let mut grants = Grants::default();
-        {
-            let mut ledger = slot.recv.lock().expect("ledger");
-            if len > ledger.remaining {
-                return Err(Fatal::new(FLOW_CONTROL_ERROR, "stream window exceeded"));
-            }
-            ledger.remaining -= len;
-            ledger.consumed += len;
-            let half = (ledger.remaining / 2).max(1);
-            if ledger.consumed >= half {
-                ledger.remaining += ledger.consumed;
-                let increment = std::mem::take(&mut ledger.consumed);
-                grants.stream = Some(codec::window(id, increment));
-            }
+    /// Charges one `DATA` arrival to both receive ledgers. Credit is not
+    /// replenished here: a `WINDOW` is owed for the bytes an origin has *taken*
+    /// (draft 01 §7), and `credit` pays it when they have been.
+    fn debit(&self, slot: &crate::session::StreamSlot, len: u32) -> Result<(), Fatal> {
+        if !slot.recv.lock().expect("ledger").debit(len) {
+            return Err(Fatal::new(FLOW_CONTROL_ERROR, "stream window exceeded"));
         }
-        {
-            let mut ledger = self.recv.lock().expect("ledger");
-            if len > ledger.remaining {
-                return Err(Fatal::new(FLOW_CONTROL_ERROR, "session window exceeded"));
-            }
-            ledger.remaining -= len;
-            ledger.consumed += len;
-            let half = (ledger.remaining / 2).max(1);
-            if ledger.consumed >= half {
-                ledger.remaining += ledger.consumed;
-                let increment = std::mem::take(&mut ledger.consumed);
-                grants.session = Some(codec::window(0, increment));
-            }
+        if !self.recv.lock().expect("ledger").debit(len) {
+            return Err(Fatal::new(FLOW_CONTROL_ERROR, "session window exceeded"));
         }
-        Ok(grants)
+        Ok(())
+    }
+
+    /// The `WINDOW` frames a delivery owes: one on the stream's own channel for
+    /// its credit, one on the control channel for stream 0's, because in v2 they
+    /// travel on different channels (§8.3).
+    pub(crate) async fn credit(&mut self, id: u32, slot: &crate::session::StreamSlot, len: u32) {
+        let stream_grant = slot.recv.lock().expect("ledger").deliver(len);
+        let session_grant = self.recv.lock().expect("ledger").deliver(len);
+        if let Some(increment) = session_grant {
+            self.write(codec::window(0, increment)).await;
+        }
+        if let Some(increment) = stream_grant {
+            self.write_ctl(id, Bytes::from(codec::window(id, increment)))
+                .await;
+        }
     }
 
     async fn on_window(&mut self, f: codec::Frame<'_>) -> Result<(), Fatal> {
@@ -375,7 +351,7 @@ impl Conn {
 
     async fn fin(&mut self, _id: u32, slot: &crate::session::StreamSlot) {
         slot.recv_fin.store(true, Ordering::Relaxed);
-        let _ = slot.ctl.send(StreamCtl::Fin).await;
+        let _ = slot.ctl.send(StreamCtl::Fin);
     }
 
     async fn on_reset(&mut self, f: codec::Frame<'_>) -> Result<(), Fatal> {
@@ -393,7 +369,7 @@ impl Conn {
                 // whatever was queued for it is dropped (§4.4: buffered data is
                 // discarded).
                 self.sched.close(f.stream);
-                let _ = slot.ctl.send(StreamCtl::Reset).await;
+                let _ = slot.ctl.send(StreamCtl::Reset);
                 session.end_stream(f.stream);
                 self.link.finish_stream(f.stream);
                 Ok(())

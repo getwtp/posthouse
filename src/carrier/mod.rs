@@ -336,6 +336,17 @@ impl Conn {
                 return sent;
             }
             CarrierMsg::Frame(frame) => return self.write(frame).await,
+            // The origin took these bytes, so the client has earned the credit
+            // back. Nothing is granted on arrival, which is what keeps a stream
+            // whose socket is slow from costing the carrier memory or progress.
+            CarrierMsg::Consumed { id, bytes } => {
+                let Some(session) = self.session.clone() else {
+                    return true;
+                };
+                if let crate::session::Lookup::Pinned(slot) = session.lookup(self.id, id) {
+                    self.credit(id, &slot, bytes).await;
+                }
+            }
         }
         true
     }

@@ -16,11 +16,6 @@ pub const CARRIER_QUEUE: usize = 128;
 /// the allocator for a new block per frame.
 pub const FRAME_POOL: usize = 64;
 
-/// Inbound `DATA` frames queued for one stream's socket writer before the
-/// carrier stops reading. With [`CHUNK`] these are exactly one receive window,
-/// so a stream can never hold more than the credit it was granted.
-pub const STREAM_QUEUE: usize = 4;
-
 /// Bytes one carrier may write into the WebSocket ahead of the socket's own
 /// drain. This is the bound that keeps a bulk stream from owning the pipe: with
 /// it, a small response waits for this many bytes rather than for every byte

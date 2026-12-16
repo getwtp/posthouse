@@ -40,7 +40,7 @@ pub struct Stream {
     /// This stream's bounded outbound queue.
     pub gate: Arc<Gate>,
     pub slot: StreamSlot,
-    pub ctl: mpsc::Receiver<StreamCtl>,
+    pub ctl: mpsc::UnboundedReceiver<StreamCtl>,
     pub cfg: Arc<Config>,
 }
 
@@ -152,7 +152,23 @@ async fn forward(mut stream: Stream, socket: TcpStream) {
                 Some(StreamCtl::Data(bytes)) => {
                     stream.session.add_bytes_in(bytes.len() as u64);
                     match writer.write_all(&bytes).await {
-                        Ok(()) => Outcome::Continue,
+                        Ok(()) => {
+                            // The window the client is owed follows what this
+                            // socket took, never what merely arrived.
+                            let taken = bytes.len() as u32;
+                            if stream
+                                .carrier_tx
+                                .send(CarrierMsg::Consumed {
+                                    id: stream.id,
+                                    bytes: taken,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            Outcome::Continue
+                        }
                         Err(err) => Outcome::Reset(err.into()),
                     }
                 }

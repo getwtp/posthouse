@@ -16,7 +16,7 @@ use wtp::wire::caps::Cap;
 use wtp::wire::VERSION_V2;
 use wtp::{code, Error};
 
-use crate::config::{Config, STREAM_QUEUE};
+use crate::config::Config;
 use crate::negotiate::{advertised_carriers, session_caps_key};
 use crate::pool::Reusable;
 use crate::sched::Gate;
@@ -58,14 +58,45 @@ pub enum CarrierMsg {
     },
     /// A frame for this carrier that no stream owns, such as `RESOLVED`.
     Frame(Vec<u8>),
+    /// Bytes handed to the origin socket, which is what earns the client its
+    /// next `WINDOW`: credit follows delivery to the origin, never arrival
+    /// (draft 01 §7).
+    Consumed {
+        id: u32,
+        bytes: u32,
+    },
 }
 
-/// The receive side of one stream's window: what the client may still send and
-/// what has arrived since the last `WINDOW` (draft 01 §7).
+/// The receive side of one window: what the client may still send, and what has
+/// been delivered since the last `WINDOW` (draft 01 §7).
 #[derive(Debug)]
 pub struct RecvLedger {
     pub remaining: u32,
     pub consumed: u32,
+}
+
+impl RecvLedger {
+    /// One `DATA` arrival. Fails when it exceeds the credit this side granted.
+    pub fn debit(&mut self, len: u32) -> bool {
+        if len > self.remaining {
+            return false;
+        }
+        self.remaining -= len;
+        true
+    }
+
+    /// Bytes this side has handed on, and the `WINDOW` that earns, if any. A
+    /// half-consumed ledger is refilled: half of what is *left*, never half of
+    /// everything ever granted (draft 01 §7, `docs/guide/testing.md`).
+    pub fn deliver(&mut self, len: u32) -> Option<u32> {
+        self.consumed = self.consumed.saturating_add(len);
+        let half = (self.remaining / 2).max(1);
+        if self.consumed < half {
+            return None;
+        }
+        self.remaining = self.remaining.saturating_add(self.consumed);
+        Some(std::mem::take(&mut self.consumed))
+    }
 }
 
 /// One stream, as the session holds it: the carrier it is pinned to and the
@@ -73,7 +104,11 @@ pub struct RecvLedger {
 #[derive(Clone)]
 pub struct StreamSlot {
     pub carrier: CarrierId,
-    pub ctl: mpsc::Sender<StreamCtl>,
+    /// Unbounded on purpose: the carrier must never wait on one stream's
+    /// socket task, or a stream the origin is slow to read stalls every other
+    /// stream's bytes behind it. What bounds this queue is the receive window —
+    /// credit is only granted once the bytes are delivered — not its depth.
+    pub ctl: mpsc::UnboundedSender<StreamCtl>,
     pub send_window: Arc<Window>,
     pub recv: Arc<Mutex<RecvLedger>>,
     pub bytes_in: Arc<AtomicU64>,
@@ -135,7 +170,7 @@ pub struct OpenStream {
 
 /// An accepted stream, handed back to the carrier task to spawn.
 pub struct Opened {
-    pub ctl: mpsc::Receiver<StreamCtl>,
+    pub ctl: mpsc::UnboundedReceiver<StreamCtl>,
     pub slot: StreamSlot,
 }
 
@@ -265,7 +300,7 @@ impl Session {
         if count >= limits.max_streams {
             return Err(OpenFailure::Refused(code::STREAM_LIMIT, "too many streams"));
         }
-        let (ctl, rx) = mpsc::channel(STREAM_QUEUE);
+        let (ctl, rx) = mpsc::unbounded_channel();
         let slot = StreamSlot {
             carrier,
             ctl,
@@ -506,5 +541,49 @@ impl Sessions {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RecvLedger;
+
+    fn ledger(window: u32) -> RecvLedger {
+        RecvLedger {
+            remaining: window,
+            consumed: 0,
+        }
+    }
+
+    #[test]
+    fn the_window_never_grants_more_than_it_started_with() {
+        let mut window = ledger(8);
+        assert!(window.debit(8));
+        assert_eq!(window.remaining, 0);
+        // A ninth byte is over the credit this side granted, whatever else is
+        // happening on the stream.
+        assert!(!window.debit(1));
+        assert_eq!(window.deliver(8), Some(8));
+        assert_eq!(window.remaining, 8);
+    }
+
+    #[test]
+    fn arriving_bytes_earn_nothing_and_delivered_bytes_refill_the_window() {
+        let mut window = ledger(8);
+        assert!(window.debit(6));
+        assert_eq!(window.remaining, 2);
+        // Queued for a socket that has taken nothing: the client is owed no
+        // credit, which is what makes this queue safe when it does not drain.
+        assert_eq!(window.deliver(0), None);
+        assert_eq!(window.remaining, 2);
+        // Half of what is left is one byte, so the first delivered byte earns
+        // the refill rather than waiting for the whole window again.
+        assert_eq!(window.deliver(1), Some(1));
+        assert_eq!(window.remaining, 3);
+        assert_eq!(window.deliver(2), Some(2));
+        assert_eq!(window.remaining, 5);
+        assert_eq!(window.deliver(3), Some(3));
+        assert_eq!(window.remaining, 8);
+        assert_eq!(window.consumed, 0);
     }
 }
