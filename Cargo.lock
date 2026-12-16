@@ -481,8 +481,8 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wtp"
-version = "1.5.0"
-source = "git+https://github.com/getwtp/translator?tag=v1.5.0#2998af1faf9e7934682db942aad6f5102813585e"
+version = "1.5.1"
+source = "git+https://github.com/getwtp/translator?tag=v1.5.1#444f9e73d5084f4de237cdf12c4e170923ba1bcb"
 
 [[package]]
 name = "zerocopy"

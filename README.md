@@ -64,7 +64,7 @@ one, what it buys, and what happens without it:
 
 | Crate | Buys | Fallback if unavailable |
 |---|---|---|
-| `wtp` (git tag `v1.5.0`) | The wire codec, the frame constants and the v1/v2 `HELLO`/caps/CONNECT codecs — this crate reimplements none of them. | Vendor `wtp`'s `frame`/`wire` modules into this crate. That is a fork of the contract, so the alternative is worse: the relay would stop being provably the same wire. |
+| `wtp` (git tag `v1.5.1`) | The wire codec, the frame constants and the v1/v2 `HELLO`/caps/CONNECT codecs — this crate reimplements none of them. | Vendor `wtp`'s `frame`/`wire` modules into this crate. That is a fork of the contract, so the alternative is worse: the relay would stop being provably the same wire. |
 | `tokio` (`rt-multi-thread`, `net`, `sync`, `time`, `io-util`) | One task per carrier and one per stream over epoll/IOCP, bounded channels as the backpressure primitive, timers for idle and grace. | Thread per carrier plus thread per stream with blocking sockets: the same state machine, roughly 2 threads per stream, no epoll; viable to a few hundred streams and more memory per stream (8 MiB stacks unless tuned). |
 | `tokio-tungstenite` | The WebSocket server handshake (SHA-1 accept key, subprotocol selection) and RFC 6455 framing. | ~150 lines of handshake plus our own framing; it is the part of a WebSocket that is easiest to get subtly wrong, which is why it is a dependency rather than code. |
 | `futures-util` (`sink`) | `Sink`/`Stream` combinators used by `tokio-tungstenite`. | Comes with `tokio-tungstenite`'s API; no real alternative. |
