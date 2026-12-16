@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.1.1 — the vendored contract pins the repeated-caps-entry rule
+
+A contract-copy patch. The wire gained no frame, field or capability, and this
+relay's behaviour is unchanged; what changed is the copy of the contract this
+repository vendors and its `vectors-parity` job diffs against.
+
+- **`tests/vectors.json` is re-vendored** from getwtp/wayfarer's
+  `spec/vectors.json` as it stands on [wayfarer#95](https://github.com/getwtp/wayfarer/pull/95),
+  which adds exactly one vector, `caps-repeat-carrier-per-value`: three entries
+  for one capability id, each carrying one value, and a fourth entry for a
+  different id. The file is copied byte for byte, as `AGENTS.md` requires.
+- **The rule it pins** is the encoder's, not the relay's:
+  [translator#38](https://github.com/getwtp/translator/pull/38) makes one CAPS
+  entry per carrier value, so a peer that repeats a capability id is stating
+  the values it holds rather than a single multi-valued entry.
+
+What this release does **not** contain:
+
+- No wire change and no behaviour change. The relay still decodes and emits the
+  same bytes; the new vector is the contract's way of pinning what the encoder
+  already does.
+- No dependency change. `wtp` remains at tag `v1.7.0`.
+- The interop matrix job and the browser-over-WebTransport gate, which belong to
+  the contract repository and run there against this tag.
+
 ## 0.1.0 — the first release of the relay as its own repository
 
 The production WTP relay now ships from `getwtp/posthouse` instead of living in
