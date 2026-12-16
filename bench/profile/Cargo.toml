@@ -1,0 +1,25 @@
+[package]
+name = "posthouse-loadgen"
+version = "0.1.0"
+edition = "2021"
+description = "The honest load generator for posthouse's per-user costs: connections, frames, sessions and tail latency."
+license = "AGPL-3.0-only"
+repository = "https://github.com/getwtp/posthouse"
+publish = false
+
+[[bin]]
+name = "posthouse-loadgen"
+path = "src/main.rs"
+
+[dependencies]
+# The same pinned wire codec the relay uses, so the load generator is a WTP
+# peer and not a second protocol.
+wtp = { git = "https://github.com/getwtp/translator", tag = "v1.7.0" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
+tokio-tungstenite = "0.28"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+wtransport = "0.7"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

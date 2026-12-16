@@ -1,0 +1,491 @@
+<?xml version="1.0" standalone="no"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg version="1.1" width="1200" height="1142" onload="init(evt)" viewBox="0 0 1200 1142" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:fg="http://github.com/jonhoo/inferno"><!--Flame graph stack visualization. See https://github.com/brendangregg/FlameGraph for latest version, and http://www.brendangregg.com/flamegraphs.html for examples.--><!--NOTES: --><defs><linearGradient id="background" y1="0" y2="1" x1="0" x2="0"><stop stop-color="#eeeeee" offset="5%"/><stop stop-color="#eeeeb0" offset="95%"/></linearGradient></defs><style type="text/css">
+text { font-family:monospace; font-size:12px }
+#title { text-anchor:middle; font-size:17px; }
+#matched { text-anchor:end; }
+#search { text-anchor:end; opacity:0.1; cursor:pointer; }
+#search:hover, #search.show { opacity:1; }
+#subtitle { text-anchor:middle; font-color:rgb(160,160,160); }
+#unzoom { cursor:pointer; }
+#frames > *:hover { stroke:black; stroke-width:0.5; cursor:pointer; }
+.hide { display:none; }
+.parent { opacity:0.5; }
+</style><script type="text/ecmascript"><![CDATA[
+        var nametype = 'Function:';
+        var fontsize = 12;
+        var fontwidth = 0.59;
+        var xpad = 10;
+        var inverted = false;
+        var searchcolor = 'rgb(230,0,230)';
+        var fluiddrawing = true;
+        var truncate_text_right = false;
+    ]]><![CDATA["use strict";
+var details, searchbtn, unzoombtn, matchedtxt, svg, searching, frames, known_font_width;
+function init(evt) {
+    details = document.getElementById("details").firstChild;
+    searchbtn = document.getElementById("search");
+    unzoombtn = document.getElementById("unzoom");
+    matchedtxt = document.getElementById("matched");
+    svg = document.getElementsByTagName("svg")[0];
+    frames = document.getElementById("frames");
+    known_font_width = get_monospace_width(frames);
+    total_samples = parseInt(frames.attributes.total_samples.value);
+    searching = 0;
+
+    // Use GET parameters to restore a flamegraph's state.
+    var restore_state = function() {
+        var params = get_params();
+        if (params.x && params.y)
+            zoom(find_group(document.querySelector('[*|x="' + params.x + '"][y="' + params.y + '"]')));
+        if (params.s)
+            search(params.s);
+    };
+
+    if (fluiddrawing) {
+        // Make width dynamic so the SVG fits its parent's width.
+        svg.removeAttribute("width");
+        // Edge requires us to have a viewBox that gets updated with size changes.
+        var isEdge = /Edge\/\d./i.test(navigator.userAgent);
+        if (!isEdge) {
+            svg.removeAttribute("viewBox");
+        }
+        var update_for_width_change = function() {
+            if (isEdge) {
+                svg.attributes.viewBox.value = "0 0 " + svg.width.baseVal.value + " " + svg.height.baseVal.value;
+            }
+
+            // Keep consistent padding on left and right of frames container.
+            frames.attributes.width.value = svg.width.baseVal.value - xpad * 2;
+
+            // Text truncation needs to be adjusted for the current width.
+            update_text_for_elements(frames.children);
+
+            // Keep search elements at a fixed distance from right edge.
+            var svgWidth = svg.width.baseVal.value;
+            searchbtn.attributes.x.value = svgWidth - xpad;
+            matchedtxt.attributes.x.value = svgWidth - xpad;
+        };
+        window.addEventListener('resize', function() {
+            update_for_width_change();
+        });
+        // This needs to be done asynchronously for Safari to work.
+        setTimeout(function() {
+            unzoom();
+            update_for_width_change();
+            restore_state();
+        }, 0);
+    } else {
+        restore_state();
+    }
+}
+// event listeners
+window.addEventListener("click", function(e) {
+    var target = find_group(e.target);
+    if (target) {
+        if (target.nodeName == "a") {
+            if (e.ctrlKey === false) return;
+            e.preventDefault();
+        }
+        if (target.classList.contains("parent")) unzoom();
+        zoom(target);
+
+        // set parameters for zoom state
+        var el = target.querySelector("rect");
+        if (el && el.attributes && el.attributes.y && el.attributes["fg:x"]) {
+            var params = get_params()
+            params.x = el.attributes["fg:x"].value;
+            params.y = el.attributes.y.value;
+            history.replaceState(null, null, parse_params(params));
+        }
+    }
+    else if (e.target.id == "unzoom") {
+        unzoom();
+
+        // remove zoom state
+        var params = get_params();
+        if (params.x) delete params.x;
+        if (params.y) delete params.y;
+        history.replaceState(null, null, parse_params(params));
+    }
+    else if (e.target.id == "search") search_prompt();
+}, false)
+// mouse-over for info
+// show
+window.addEventListener("mouseover", function(e) {
+    var target = find_group(e.target);
+    if (target) details.nodeValue = nametype + " " + g_to_text(target);
+}, false)
+// clear
+window.addEventListener("mouseout", function(e) {
+    var target = find_group(e.target);
+    if (target) details.nodeValue = ' ';
+}, false)
+// ctrl-F for search
+window.addEventListener("keydown",function (e) {
+    if (e.keyCode === 114 || (e.ctrlKey && e.keyCode === 70)) {
+        e.preventDefault();
+        search_prompt();
+    }
+}, false)
+// functions
+function get_params() {
+    var params = {};
+    var paramsarr = window.location.search.substr(1).split('&');
+    for (var i = 0; i < paramsarr.length; ++i) {
+        var tmp = paramsarr[i].split("=");
+        if (!tmp[0] || !tmp[1]) continue;
+        params[tmp[0]]  = decodeURIComponent(tmp[1]);
+    }
+    return params;
+}
+function parse_params(params) {
+    var uri = "?";
+    for (var key in params) {
+        uri += key + '=' + encodeURIComponent(params[key]) + '&';
+    }
+    if (uri.slice(-1) == "&")
+        uri = uri.substring(0, uri.length - 1);
+    if (uri == '?')
+        uri = window.location.href.split('?')[0];
+    return uri;
+}
+function find_child(node, selector) {
+    var children = node.querySelectorAll(selector);
+    if (children.length) return children[0];
+    return;
+}
+function find_group(node) {
+    var parent = node.parentElement;
+    if (!parent) return;
+    if (parent.id == "frames") return node;
+    return find_group(parent);
+}
+function orig_save(e, attr, val) {
+    if (e.attributes["fg:orig_" + attr] != undefined) return;
+    if (e.attributes[attr] == undefined) return;
+    if (val == undefined) val = e.attributes[attr].value;
+    e.setAttribute("fg:orig_" + attr, val);
+}
+function orig_load(e, attr) {
+    if (e.attributes["fg:orig_"+attr] == undefined) return;
+    e.attributes[attr].value = e.attributes["fg:orig_" + attr].value;
+    e.removeAttribute("fg:orig_" + attr);
+}
+function g_to_text(e) {
+    var text = find_child(e, "title").firstChild.nodeValue;
+    return (text)
+}
+function g_to_func(e) {
+    var func = g_to_text(e);
+    // if there's any manipulation we want to do to the function
+    // name before it's searched, do it here before returning.
+    return (func);
+}
+function get_monospace_width(frames) {
+    // Given the id="frames" element, return the width of text characters if
+    // this is a monospace font, otherwise return 0.
+    text = find_child(frames.children[0], "text");
+    originalContent = text.textContent;
+    text.textContent = "!";
+    bangWidth = text.getComputedTextLength();
+    text.textContent = "W";
+    wWidth = text.getComputedTextLength();
+    text.textContent = originalContent;
+    if (bangWidth === wWidth) {
+        return bangWidth;
+    } else {
+        return 0;
+    }
+}
+function update_text_for_elements(elements) {
+    // In order to render quickly in the browser, you want to do one pass of
+    // reading attributes, and one pass of mutating attributes. See
+    // https://web.dev/avoid-large-complex-layouts-and-layout-thrashing/ for details.
+
+    // Fall back to inefficient calculation, if we're variable-width font.
+    // TODO This should be optimized somehow too.
+    if (known_font_width === 0) {
+        for (var i = 0; i < elements.length; i++) {
+            update_text(elements[i]);
+        }
+        return;
+    }
+
+    var textElemNewAttributes = [];
+    for (var i = 0; i < elements.length; i++) {
+        var e = elements[i];
+        var r = find_child(e, "rect");
+        var t = find_child(e, "text");
+        var w = parseFloat(r.attributes.width.value) * frames.attributes.width.value / 100 - 3;
+        var txt = find_child(e, "title").textContent.replace(/\([^(]*\)$/,"");
+        var newX = format_percent((parseFloat(r.attributes.x.value) + (100 * 3 / frames.attributes.width.value)));
+
+        // Smaller than this size won't fit anything
+        if (w < 2 * known_font_width) {
+            textElemNewAttributes.push([newX, ""]);
+            continue;
+        }
+
+        // Fit in full text width
+        if (txt.length * known_font_width < w) {
+            textElemNewAttributes.push([newX, txt]);
+            continue;
+        }
+
+        var substringLength = Math.floor(w / known_font_width) - 2;
+        if (truncate_text_right) {
+            // Truncate the right side of the text.
+            textElemNewAttributes.push([newX, txt.substring(0, substringLength) + ".."]);
+            continue;
+        } else {
+            // Truncate the left side of the text.
+            textElemNewAttributes.push([newX, ".." + txt.substring(txt.length - substringLength, txt.length)]);
+            continue;
+        }
+    }
+
+    console.assert(textElemNewAttributes.length === elements.length, "Resize failed, please file a bug at https://github.com/jonhoo/inferno/");
+
+    // Now that we know new textContent, set it all in one go so we don't refresh a bazillion times.
+    for (var i = 0; i < elements.length; i++) {
+        var e = elements[i];
+        var values = textElemNewAttributes[i];
+        var t = find_child(e, "text");
+        t.attributes.x.value = values[0];
+        t.textContent = values[1];
+    }
+}
+
+function update_text(e) {
+    var r = find_child(e, "rect");
+    var t = find_child(e, "text");
+    var w = parseFloat(r.attributes.width.value) * frames.attributes.width.value / 100 - 3;
+    var txt = find_child(e, "title").textContent.replace(/\([^(]*\)$/,"");
+    t.attributes.x.value = format_percent((parseFloat(r.attributes.x.value) + (100 * 3 / frames.attributes.width.value)));
+
+    // Smaller than this size won't fit anything
+    if (w < 2 * fontsize * fontwidth) {
+        t.textContent = "";
+        return;
+    }
+    t.textContent = txt;
+    // Fit in full text width
+    if (t.getComputedTextLength() < w)
+        return;
+    if (truncate_text_right) {
+        // Truncate the right side of the text.
+        for (var x = txt.length - 2; x > 0; x--) {
+            if (t.getSubStringLength(0, x + 2) <= w) {
+                t.textContent = txt.substring(0, x) + "..";
+                return;
+            }
+        }
+    } else {
+        // Truncate the left side of the text.
+        for (var x = 2; x < txt.length; x++) {
+            if (t.getSubStringLength(x - 2, txt.length) <= w) {
+                t.textContent = ".." + txt.substring(x, txt.length);
+                return;
+            }
+        }
+    }
+    t.textContent = "";
+}
+// zoom
+function zoom_reset(e) {
+    if (e.tagName == "rect") {
+        e.attributes.x.value = format_percent(100 * parseInt(e.attributes["fg:x"].value) / total_samples);
+        e.attributes.width.value = format_percent(100 * parseInt(e.attributes["fg:w"].value) / total_samples);
+    }
+    if (e.childNodes == undefined) return;
+    for(var i = 0, c = e.childNodes; i < c.length; i++) {
+        zoom_reset(c[i]);
+    }
+}
+function zoom_child(e, x, zoomed_width_samples) {
+    if (e.tagName == "text") {
+        var parent_x = parseFloat(find_child(e.parentNode, "rect[x]").attributes.x.value);
+        e.attributes.x.value = format_percent(parent_x + (100 * 3 / frames.attributes.width.value));
+    } else if (e.tagName == "rect") {
+        e.attributes.x.value = format_percent(100 * (parseInt(e.attributes["fg:x"].value) - x) / zoomed_width_samples);
+        e.attributes.width.value = format_percent(100 * parseInt(e.attributes["fg:w"].value) / zoomed_width_samples);
+    }
+    if (e.childNodes == undefined) return;
+    for(var i = 0, c = e.childNodes; i < c.length; i++) {
+        zoom_child(c[i], x, zoomed_width_samples);
+    }
+}
+function zoom_parent(e) {
+    if (e.attributes) {
+        if (e.attributes.x != undefined) {
+            e.attributes.x.value = "0.0%";
+        }
+        if (e.attributes.width != undefined) {
+            e.attributes.width.value = "100.0%";
+        }
+    }
+    if (e.childNodes == undefined) return;
+    for(var i = 0, c = e.childNodes; i < c.length; i++) {
+        zoom_parent(c[i]);
+    }
+}
+function zoom(node) {
+    var attr = find_child(node, "rect").attributes;
+    var width = parseInt(attr["fg:w"].value);
+    var xmin = parseInt(attr["fg:x"].value);
+    var xmax = xmin + width;
+    var ymin = parseFloat(attr.y.value);
+    unzoombtn.classList.remove("hide");
+    var el = frames.children;
+    var to_update_text = [];
+    for (var i = 0; i < el.length; i++) {
+        var e = el[i];
+        var a = find_child(e, "rect").attributes;
+        var ex = parseInt(a["fg:x"].value);
+        var ew = parseInt(a["fg:w"].value);
+        // Is it an ancestor
+        if (!inverted) {
+            var upstack = parseFloat(a.y.value) > ymin;
+        } else {
+            var upstack = parseFloat(a.y.value) < ymin;
+        }
+        if (upstack) {
+            // Direct ancestor
+            if (ex <= xmin && (ex+ew) >= xmax) {
+                e.classList.add("parent");
+                zoom_parent(e);
+                to_update_text.push(e);
+            }
+            // not in current path
+            else
+                e.classList.add("hide");
+        }
+        // Children maybe
+        else {
+            // no common path
+            if (ex < xmin || ex >= xmax) {
+                e.classList.add("hide");
+            }
+            else {
+                zoom_child(e, xmin, width);
+                to_update_text.push(e);
+            }
+        }
+    }
+    update_text_for_elements(to_update_text);
+}
+function unzoom() {
+    unzoombtn.classList.add("hide");
+    var el = frames.children;
+    for(var i = 0; i < el.length; i++) {
+        el[i].classList.remove("parent");
+        el[i].classList.remove("hide");
+        zoom_reset(el[i]);
+    }
+    update_text_for_elements(el);
+}
+// search
+function reset_search() {
+    var el = document.querySelectorAll("#frames rect");
+    for (var i = 0; i < el.length; i++) {
+        orig_load(el[i], "fill")
+    }
+    var params = get_params();
+    delete params.s;
+    history.replaceState(null, null, parse_params(params));
+}
+function search_prompt() {
+    if (!searching) {
+        var term = prompt("Enter a search term (regexp " +
+            "allowed, eg: ^ext4_)", "");
+        if (term != null) {
+            search(term)
+        }
+    } else {
+        reset_search();
+        searching = 0;
+        searchbtn.classList.remove("show");
+        searchbtn.firstChild.nodeValue = "Search"
+        matchedtxt.classList.add("hide");
+        matchedtxt.firstChild.nodeValue = ""
+    }
+}
+function search(term) {
+    var re = new RegExp(term);
+    var el = frames.children;
+    var matches = new Object();
+    var maxwidth = 0;
+    for (var i = 0; i < el.length; i++) {
+        var e = el[i];
+        // Skip over frames which are either not visible, or below the zoomed-to frame
+        if (e.classList.contains("hide") || e.classList.contains("parent")) {
+            continue;
+        }
+        var func = g_to_func(e);
+        var rect = find_child(e, "rect");
+        if (func == null || rect == null)
+            continue;
+        // Save max width. Only works as we have a root frame
+        var w = parseInt(rect.attributes["fg:w"].value);
+        if (w > maxwidth)
+            maxwidth = w;
+        if (func.match(re)) {
+            // highlight
+            var x = parseInt(rect.attributes["fg:x"].value);
+            orig_save(rect, "fill");
+            rect.attributes.fill.value = searchcolor;
+            // remember matches
+            if (matches[x] == undefined) {
+                matches[x] = w;
+            } else {
+                if (w > matches[x]) {
+                    // overwrite with parent
+                    matches[x] = w;
+                }
+            }
+            searching = 1;
+        }
+    }
+    if (!searching)
+        return;
+    var params = get_params();
+    params.s = term;
+    history.replaceState(null, null, parse_params(params));
+
+    searchbtn.classList.add("show");
+    searchbtn.firstChild.nodeValue = "Reset Search";
+    // calculate percent matched, excluding vertical overlap
+    var count = 0;
+    var lastx = -1;
+    var lastw = 0;
+    var keys = Array();
+    for (k in matches) {
+        if (matches.hasOwnProperty(k))
+            keys.push(k);
+    }
+    // sort the matched frames by their x location
+    // ascending, then width descending
+    keys.sort(function(a, b){
+        return a - b;
+    });
+    // Step through frames saving only the biggest bottom-up frames
+    // thanks to the sort order. This relies on the tree property
+    // where children are always smaller than their parents.
+    for (var k in keys) {
+        var x = parseInt(keys[k]);
+        var w = matches[keys[k]];
+        if (x >= lastx + lastw) {
+            count += w;
+            lastx = x;
+            lastw = w;
+        }
+    }
+    // display matched percent
+    matchedtxt.classList.remove("hide");
+    var pct = 100 * count / maxwidth;
+    if (pct != 100) pct = pct.toFixed(1);
+    matchedtxt.firstChild.nodeValue = "Matched: " + pct + "%";
+}
+function format_percent(n) {
+    return n.toFixed(4) + "%";
+}
+]]></script><rect x="0" y="0" width="100%" height="1142" fill="url(#background)"/><text id="title" fill="rgb(0,0,0)" x="50.0000%" y="24.00">relayd ws steady state</text><text id="details" fill="rgb(0,0,0)" x="10" y="1125.00"> </text><text id="unzoom" class="hide" fill="rgb(0,0,0)" x="10" y="24.00">Reset Zoom</text><text id="search" fill="rgb(0,0,0)" x="1190" y="24.00">Search</text><text id="matched" fill="rgb(0,0,0)" x="1190" y="1125.00"> </text><svg id="frames" x="10" width="1180" total_samples="10342685288"><g><title>&lt;alloc::collections::vec_deque::VecDeque&lt;relayd::sched::Item&gt;&gt;::push_front_mut (4,008,016 samples, 0.04%)</title><rect x="0.0000%" y="1061" width="0.0388%" height="15" fill="rgb(227,0,7)" fg:x="0" fg:w="4008016"/><text x="0.2500%" y="1071.50"></text></g><g><title>&lt;alloc::raw_vec::RawVec&lt;relayd::codec::Frame&gt;&gt;::grow_one (2,004,008 samples, 0.02%)</title><rect x="0.0388%" y="1061" width="0.0194%" height="15" fill="rgb(217,0,24)" fg:x="4008016" fg:w="2004008"/><text x="0.2888%" y="1071.50"></text></g><g><title>&lt;bytes::bytes::Bytes&gt;::slice::&lt;core::ops::range::RangeFrom&lt;usize&gt;&gt; (2,004,008 samples, 0.02%)</title><rect x="0.0581%" y="1061" width="0.0194%" height="15" fill="rgb(221,193,54)" fg:x="6012024" fg:w="2004008"/><text x="0.3081%" y="1071.50"></text></g><g><title>&lt;bytes::bytes::Bytes&gt;::slice::&lt;core::ops::range::RangeTo&lt;usize&gt;&gt; (6,012,024 samples, 0.06%)</title><rect x="0.0775%" y="1061" width="0.0581%" height="15" fill="rgb(248,212,6)" fg:x="8016032" fg:w="6012024"/><text x="0.3275%" y="1071.50"></text></g><g><title>&lt;bytes::bytes_mut::BytesMut&gt;::split_to (2,004,008 samples, 0.02%)</title><rect x="0.1356%" y="1061" width="0.0194%" height="15" fill="rgb(208,68,35)" fg:x="14028056" fg:w="2004008"/><text x="0.3856%" y="1071.50"></text></g><g><title>&lt;core::hash::sip::Hasher&lt;core::hash::sip::Sip13Rounds&gt; as core::hash::Hasher&gt;::write (6,012,024 samples, 0.06%)</title><rect x="0.1550%" y="1061" width="0.0581%" height="15" fill="rgb(232,128,0)" fg:x="16032064" fg:w="6012024"/><text x="0.4050%" y="1071.50"></text></g><g><title>&lt;relayd::carrier::Conn&gt;::on_carrier_msg::{closure#0} (6,012,024 samples, 0.06%)</title><rect x="0.2131%" y="1061" width="0.0581%" height="15" fill="rgb(207,160,47)" fg:x="22044088" fg:w="6012024"/><text x="0.4631%" y="1071.50"></text></g><g><title>&lt;relayd::carrier::Conn&gt;::pump::{closure#0} (46,092,184 samples, 0.45%)</title><rect x="0.2713%" y="1061" width="0.4457%" height="15" fill="rgb(228,23,34)" fg:x="28056112" fg:w="46092184"/><text x="0.5213%" y="1071.50"></text></g><g><title>[libc.so.6] (4,008,016 samples, 0.04%)</title><rect x="0.6782%" y="1045" width="0.0388%" height="15" fill="rgb(218,30,26)" fg:x="70140280" fg:w="4008016"/><text x="0.9282%" y="1055.50"></text></g><g><title>[libc.so.6] (4,008,016 samples, 0.04%)</title><rect x="0.6782%" y="1029" width="0.0388%" height="15" fill="rgb(220,122,19)" fg:x="70140280" fg:w="4008016"/><text x="0.9282%" y="1039.50"></text></g><g><title>[libc.so.6] (2,004,008 samples, 0.02%)</title><rect x="0.6975%" y="1013" width="0.0194%" height="15" fill="rgb(250,228,42)" fg:x="72144288" fg:w="2004008"/><text x="0.9475%" y="1023.50"></text></g><g><title>[[vdso]] (2,004,008 samples, 0.02%)</title><rect x="0.7363%" y="1029" width="0.0194%" height="15" fill="rgb(240,193,28)" fg:x="76152304" fg:w="2004008"/><text x="0.9863%" y="1039.50"></text></g><g><title>&lt;relayd::carrier::Conn&gt;::run::{closure#0} (8,016,032 samples, 0.08%)</title><rect x="0.7169%" y="1061" width="0.0775%" height="15" fill="rgb(216,20,37)" fg:x="74148296" fg:w="8016032"/><text x="0.9669%" y="1071.50"></text></g><g><title>&lt;std::sys::pal::unix::time::Timespec&gt;::now (6,012,024 samples, 0.06%)</title><rect x="0.7363%" y="1045" width="0.0581%" height="15" fill="rgb(206,188,39)" fg:x="76152304" fg:w="6012024"/><text x="0.9863%" y="1055.50"></text></g><g><title>clock_gettime (4,008,016 samples, 0.04%)</title><rect x="0.7557%" y="1029" width="0.0388%" height="15" fill="rgb(217,207,13)" fg:x="78156312" fg:w="4008016"/><text x="1.0057%" y="1039.50"></text></g><g><title>[[vdso]] (4,008,016 samples, 0.04%)</title><rect x="0.7557%" y="1013" width="0.0388%" height="15" fill="rgb(231,73,38)" fg:x="78156312" fg:w="4008016"/><text x="1.0057%" y="1023.50"></text></g><g><title>&lt;relayd::carrier::link::Link&gt;::flush::{closure#0} (6,012,024 samples, 0.06%)</title><rect x="0.7944%" y="1061" width="0.0581%" height="15" fill="rgb(225,20,46)" fg:x="82164328" fg:w="6012024"/><text x="1.0444%" y="1071.50"></text></g><g><title>&lt;relayd::carrier::link::Link&gt;::recv::{closure#0} (22,044,088 samples, 0.21%)</title><rect x="0.8525%" y="1061" width="0.2131%" height="15" fill="rgb(210,31,41)" fg:x="88176352" fg:w="22044088"/><text x="1.1025%" y="1071.50"></text></g><g><title>&lt;relayd::carrier::link::ws::WsLink&gt;::write_control::{closure#0} (4,008,016 samples, 0.04%)</title><rect x="1.0657%" y="1061" width="0.0388%" height="15" fill="rgb(221,200,47)" fg:x="110220440" fg:w="4008016"/><text x="1.3157%" y="1071.50"></text></g><g><title>&lt;relayd::pool::Pool&gt;::take (14,028,056 samples, 0.14%)</title><rect x="1.1044%" y="1061" width="0.1356%" height="15" fill="rgb(226,26,5)" fg:x="114228456" fg:w="14028056"/><text x="1.3544%" y="1071.50"></text></g><g><title>&lt;relayd::pool::Reusable as core::ops::drop::Drop&gt;::drop (14,028,056 samples, 0.14%)</title><rect x="1.2401%" y="1061" width="0.1356%" height="15" fill="rgb(249,33,26)" fg:x="128256512" fg:w="14028056"/><text x="1.4901%" y="1071.50"></text></g><g><title>&lt;relayd::route::Route&gt;::send::{closure#0} (6,012,024 samples, 0.06%)</title><rect x="1.3757%" y="1061" width="0.0581%" height="15" fill="rgb(235,183,28)" fg:x="142284568" fg:w="6012024"/><text x="1.6257%" y="1071.50"></text></g><g><title>&lt;relayd::sched::Scheduler&gt;::next (32,064,128 samples, 0.31%)</title><rect x="1.4338%" y="1061" width="0.3100%" height="15" fill="rgb(221,5,38)" fg:x="148296592" fg:w="32064128"/><text x="1.6838%" y="1071.50"></text></g><g><title>&lt;relayd::session::Session&gt;::add_bytes_out (18,036,072 samples, 0.17%)</title><rect x="1.7438%" y="1061" width="0.1744%" height="15" fill="rgb(247,18,42)" fg:x="180360720" fg:w="18036072"/><text x="1.9938%" y="1071.50"></text></g><g><title>&lt;relayd::session::Session&gt;::lookup (8,016,032 samples, 0.08%)</title><rect x="1.9182%" y="1061" width="0.0775%" height="15" fill="rgb(241,131,45)" fg:x="198396792" fg:w="8016032"/><text x="2.1682%" y="1071.50"></text></g><g><title>&lt;relayd::window::Window&gt;::available (18,036,072 samples, 0.17%)</title><rect x="1.9957%" y="1061" width="0.1744%" height="15" fill="rgb(249,31,29)" fg:x="206412824" fg:w="18036072"/><text x="2.2457%" y="1071.50"></text></g><g><title>&lt;relayd::window::Window&gt;::try_take (6,012,024 samples, 0.06%)</title><rect x="2.1701%" y="1061" width="0.0581%" height="15" fill="rgb(225,111,53)" fg:x="224448896" fg:w="6012024"/><text x="2.4201%" y="1071.50"></text></g><g><title>&lt;std::hash::random::RandomState as core::hash::BuildHasher&gt;::hash_one::&lt;&amp;u32&gt; (16,032,064 samples, 0.16%)</title><rect x="2.2283%" y="1061" width="0.1550%" height="15" fill="rgb(238,160,17)" fg:x="230460920" fg:w="16032064"/><text x="2.4783%" y="1071.50"></text></g><g><title>&lt;tokio::runtime::io::driver::Driver&gt;::turn (90,180,360 samples, 0.87%)</title><rect x="2.3833%" y="1061" width="0.8719%" height="15" fill="rgb(214,148,48)" fg:x="246492984" fg:w="90180360"/><text x="2.6333%" y="1071.50"></text></g><g><title>epoll_wait (88,176,352 samples, 0.85%)</title><rect x="2.4026%" y="1045" width="0.8525%" height="15" fill="rgb(232,36,49)" fg:x="248496992" fg:w="88176352"/><text x="2.6526%" y="1055.50"></text></g><g><title>[libc.so.6] (88,176,352 samples, 0.85%)</title><rect x="2.4026%" y="1029" width="0.8525%" height="15" fill="rgb(209,103,24)" fg:x="248496992" fg:w="88176352"/><text x="2.6526%" y="1039.50"></text></g><g><title>[unknown] (88,176,352 samples, 0.85%)</title><rect x="2.4026%" y="1013" width="0.8525%" height="15" fill="rgb(229,88,8)" fg:x="248496992" fg:w="88176352"/><text x="2.6526%" y="1023.50"></text></g><g><title>[unknown] (88,176,352 samples, 0.85%)</title><rect x="2.4026%" y="997" width="0.8525%" height="15" fill="rgb(213,181,19)" fg:x="248496992" fg:w="88176352"/><text x="2.6526%" y="1007.50"></text></g><g><title>[unknown] (86,172,344 samples, 0.83%)</title><rect x="2.4220%" y="981" width="0.8332%" height="15" fill="rgb(254,191,54)" fg:x="250501000" fg:w="86172344"/><text x="2.6720%" y="991.50"></text></g><g><title>[unknown] (86,172,344 samples, 0.83%)</title><rect x="2.4220%" y="965" width="0.8332%" height="15" fill="rgb(241,83,37)" fg:x="250501000" fg:w="86172344"/><text x="2.6720%" y="975.50"></text></g><g><title>[unknown] (86,172,344 samples, 0.83%)</title><rect x="2.4220%" y="949" width="0.8332%" height="15" fill="rgb(233,36,39)" fg:x="250501000" fg:w="86172344"/><text x="2.6720%" y="959.50"></text></g><g><title>[unknown] (84,168,336 samples, 0.81%)</title><rect x="2.4414%" y="933" width="0.8138%" height="15" fill="rgb(226,3,54)" fg:x="252505008" fg:w="84168336"/><text x="2.6914%" y="943.50"></text></g><g><title>[unknown] (84,168,336 samples, 0.81%)</title><rect x="2.4414%" y="917" width="0.8138%" height="15" fill="rgb(245,192,40)" fg:x="252505008" fg:w="84168336"/><text x="2.6914%" y="927.50"></text></g><g><title>[unknown] (42,084,168 samples, 0.41%)</title><rect x="2.8483%" y="901" width="0.4069%" height="15" fill="rgb(238,167,29)" fg:x="294589176" fg:w="42084168"/><text x="3.0983%" y="911.50"></text></g><g><title>[unknown] (6,012,024 samples, 0.06%)</title><rect x="3.1971%" y="885" width="0.0581%" height="15" fill="rgb(232,182,51)" fg:x="330661320" fg:w="6012024"/><text x="3.4471%" y="895.50"></text></g><g><title>[unknown] (2,004,008 samples, 0.02%)</title><rect x="3.2358%" y="869" width="0.0194%" height="15" fill="rgb(231,60,39)" fg:x="334669336" fg:w="2004008"/><text x="3.4858%" y="879.50"></text></g><g><title>&lt;tokio::runtime::io::registration::Registration&gt;::poll_ready (2,004,008 samples, 0.02%)</title><rect x="3.2552%" y="1061" width="0.0194%" height="15" fill="rgb(208,69,12)" fg:x="336673344" fg:w="2004008"/><text x="3.5052%" y="1071.50"></text></g><g><title>&lt;tokio::runtime::io::scheduled_io::ScheduledIo&gt;::wake (2,004,008 samples, 0.02%)</title><rect x="3.2746%" y="1061" width="0.0194%" height="15" fill="rgb(235,93,37)" fg:x="338677352" fg:w="2004008"/><text x="3.5246%" y="1071.50"></text></g><g><title>&lt;tokio::runtime::scheduler::defer::Defer&gt;::defer (2,004,008 samples, 0.02%)</title><rect x="3.2939%" y="1061" width="0.0194%" height="15" fill="rgb(213,116,39)" fg:x="340681360" fg:w="2004008"/><text x="3.5439%" y="1071.50"></text></g><g><title>&lt;tokio::runtime::scheduler::multi_thread::handle::Handle&gt;::schedule_task (2,004,008 samples, 0.02%)</title><rect x="3.3133%" y="1061" width="0.0194%" height="15" fill="rgb(222,207,29)" fg:x="342685368" fg:w="2004008"/><text x="3.5633%" y="1071.50"></text></g><g><title>&lt;tokio::runtime::scheduler::multi_thread::worker::Context&gt;::run_task (10,020,040 samples, 0.10%)</title><rect x="3.3327%" y="1061" width="0.0969%" height="15" fill="rgb(206,96,30)" fg:x="344689376" fg:w="10020040"/><text x="3.5827%" y="1071.50"></text></g><g><title>&lt;tokio::runtime::time::Driver&gt;::park_internal (2,004,008 samples, 0.02%)</title><rect x="3.4296%" y="1061" width="0.0194%" height="15" fill="rgb(218,138,4)" fg:x="354709416" fg:w="2004008"/><text x="3.6796%" y="1071.50"></text></g><g><title>&lt;std::sys::pal::unix::time::Timespec&gt;::now (2,004,008 samples, 0.02%)</title><rect x="3.4296%" y="1045" width="0.0194%" height="15" fill="rgb(250,191,14)" fg:x="354709416" fg:w="2004008"/><text x="3.6796%" y="1055.50"></text></g><g><title>clock_gettime (2,004,008 samples, 0.02%)</title><rect x="3.4296%" y="1029" width="0.0194%" height="15" fill="rgb(239,60,40)" fg:x="354709416" fg:w="2004008"/><text x="3.6796%" y="1039.50"></text></g><g><title>[[vdso]] (2,004,008 samples, 0.02%)</title><rect x="3.4296%" y="1013" width="0.0194%" height="15" fill="rgb(206,27,48)" fg:x="354709416" fg:w="2004008"/><text x="3.6796%" y="1023.50"></text></g><g><title>&lt;tokio::sync::batch_semaphore::Acquire as core::future::future::Future&gt;::poll (4,008,016 samples, 0.04%)</title><rect x="3.4489%" y="1061" width="0.0388%" height="15" fill="rgb(225,35,8)" fg:x="356713424" fg:w="4008016"/><text x="3.6989%" y="1071.50"></text></g><g><title>&lt;tokio::sync::mpsc::bounded::Sender&lt;relayd::session::CarrierMsg&gt;&gt;::send::{closure#0} (10,020,040 samples, 0.10%)</title><rect x="3.4877%" y="1061" width="0.0969%" height="15" fill="rgb(250,213,24)" fg:x="360721440" fg:w="10020040"/><text x="3.7377%" y="1071.50"></text></g><g><title>&lt;tokio::sync::mpsc::list::Rx&lt;relayd::session::StreamCtl&gt;&gt;::pop (2,004,008 samples, 0.02%)</title><rect x="3.5846%" y="1061" width="0.0194%" height="15" fill="rgb(247,123,22)" fg:x="370741480" fg:w="2004008"/><text x="3.8346%" y="1071.50"></text></g><g><title>&lt;tokio::sync::mpsc::list::Rx&lt;tokio::sync::oneshot::Sender&lt;()&gt;&gt;&gt;::pop (8,016,032 samples, 0.08%)</title><rect x="3.6040%" y="1061" width="0.0775%" height="15" fill="rgb(231,138,38)" fg:x="372745488" fg:w="8016032"/><text x="3.8540%" y="1071.50"></text></g><g><title>&lt;tokio::sync::mpsc::list::Tx&lt;relayd::session::CarrierMsg&gt;&gt;::find_block (2,004,008 samples, 0.02%)</title><rect x="3.6815%" y="1061" width="0.0194%" height="15" fill="rgb(231,145,46)" fg:x="380761520" fg:w="2004008"/><text x="3.9315%" y="1071.50"></text></g><g><title>&lt;tokio::sync::notify::NotifiedProject&gt;::drop_notified (2,004,008 samples, 0.02%)</title><rect x="3.7008%" y="1061" width="0.0194%" height="15" fill="rgb(251,118,11)" fg:x="382765528" fg:w="2004008"/><text x="3.9508%" y="1071.50"></text></g><g><title>&lt;tokio::sync::notify::NotifyGuard&gt;::notify_waiters (2,004,008 samples, 0.02%)</title><rect x="3.7202%" y="1061" width="0.0194%" height="15" fill="rgb(217,147,25)" fg:x="384769536" fg:w="2004008"/><text x="3.9702%" y="1071.50"></text></g><g><title>&lt;tokio::sync::task::atomic_waker::AtomicWaker&gt;::register_by_ref (12,024,048 samples, 0.12%)</title><rect x="3.7396%" y="1061" width="0.1163%" height="15" fill="rgb(247,81,37)" fg:x="386773544" fg:w="12024048"/><text x="3.9896%" y="1071.50"></text></g><g><title>&lt;tokio::time::sleep::Sleep&gt;::reset (4,008,016 samples, 0.04%)</title><rect x="3.8558%" y="1061" width="0.0388%" height="15" fill="rgb(209,12,38)" fg:x="398797592" fg:w="4008016"/><text x="4.1058%" y="1071.50"></text></g><g><title>&lt;tokio_tungstenite::compat::AllowStd&lt;tokio::net::tcp::stream::TcpStream&gt; as alloc::io::read::Read&gt;::read (2,004,008 samples, 0.02%)</title><rect x="3.8946%" y="1061" width="0.0194%" height="15" fill="rgb(227,1,9)" fg:x="402805608" fg:w="2004008"/><text x="4.1446%" y="1071.50"></text></g><g><title>&lt;tungstenite::protocol::WebSocketContext&gt;::_write::&lt;tokio_tungstenite::compat::AllowStd&lt;tokio::net::tcp::stream::TcpStream&gt;&gt; (2,004,008 samples, 0.02%)</title><rect x="3.9140%" y="1061" width="0.0194%" height="15" fill="rgb(248,47,43)" fg:x="404809616" fg:w="2004008"/><text x="4.1640%" y="1071.50"></text></g><g><title>&lt;tungstenite::protocol::frame::frame::Frame&gt;::format_into_buf (8,016,032 samples, 0.08%)</title><rect x="3.9333%" y="1061" width="0.0775%" height="15" fill="rgb(221,10,30)" fg:x="406813624" fg:w="8016032"/><text x="4.1833%" y="1071.50"></text></g><g><title>[libc.so.6] (1,643,286,560 samples, 15.89%)</title><rect x="4.0109%" y="1061" width="15.8884%" height="15" fill="rgb(210,229,1)" fg:x="414829656" fg:w="1643286560"/><text x="4.2609%" y="1071.50">[libc.so.6]</text></g><g><title>[unknown] (88,176,352 samples, 0.85%)</title><rect x="19.0467%" y="1045" width="0.8525%" height="15" fill="rgb(222,148,37)" fg:x="1969939864" fg:w="88176352"/><text x="19.2967%" y="1055.50"></text></g><g><title>[unknown] (88,176,352 samples, 0.85%)</title><rect x="19.0467%" y="1029" width="0.8525%" height="15" fill="rgb(234,67,33)" fg:x="1969939864" fg:w="88176352"/><text x="19.2967%" y="1039.50"></text></g><g><title>[unknown] (88,176,352 samples, 0.85%)</title><rect x="19.0467%" y="1013" width="0.8525%" height="15" fill="rgb(247,98,35)" fg:x="1969939864" fg:w="88176352"/><text x="19.2967%" y="1023.50"></text></g><g><title>[unknown] (66,132,264 samples, 0.64%)</title><rect x="19.2598%" y="997" width="0.6394%" height="15" fill="rgb(247,138,52)" fg:x="1991983952" fg:w="66132264"/><text x="19.5098%" y="1007.50"></text></g><g><title>[unknown] (66,132,264 samples, 0.64%)</title><rect x="19.2598%" y="981" width="0.6394%" height="15" fill="rgb(213,79,30)" fg:x="1991983952" fg:w="66132264"/><text x="19.5098%" y="991.50"></text></g><g><title>[unknown] (62,124,248 samples, 0.60%)</title><rect x="19.2986%" y="965" width="0.6007%" height="15" fill="rgb(246,177,23)" fg:x="1995991968" fg:w="62124248"/><text x="19.5486%" y="975.50"></text></g><g><title>[unknown] (60,120,240 samples, 0.58%)</title><rect x="19.3180%" y="949" width="0.5813%" height="15" fill="rgb(230,62,27)" fg:x="1997995976" fg:w="60120240"/><text x="19.5680%" y="959.50"></text></g><g><title>[unknown] (54,108,216 samples, 0.52%)</title><rect x="19.3761%" y="933" width="0.5232%" height="15" fill="rgb(216,154,8)" fg:x="2004008000" fg:w="54108216"/><text x="19.6261%" y="943.50"></text></g><g><title>[unknown] (50,100,200 samples, 0.48%)</title><rect x="19.4148%" y="917" width="0.4844%" height="15" fill="rgb(244,35,45)" fg:x="2008016016" fg:w="50100200"/><text x="19.6648%" y="927.50"></text></g><g><title>[unknown] (48,096,192 samples, 0.47%)</title><rect x="19.4342%" y="901" width="0.4650%" height="15" fill="rgb(251,115,12)" fg:x="2010020024" fg:w="48096192"/><text x="19.6842%" y="911.50"></text></g><g><title>[unknown] (38,076,152 samples, 0.37%)</title><rect x="19.5311%" y="885" width="0.3681%" height="15" fill="rgb(240,54,50)" fg:x="2020040064" fg:w="38076152"/><text x="19.7811%" y="895.50"></text></g><g><title>[unknown] (36,072,144 samples, 0.35%)</title><rect x="19.5505%" y="869" width="0.3488%" height="15" fill="rgb(233,84,52)" fg:x="2022044072" fg:w="36072144"/><text x="19.8005%" y="879.50"></text></g><g><title>[unknown] (22,044,088 samples, 0.21%)</title><rect x="19.6861%" y="853" width="0.2131%" height="15" fill="rgb(207,117,47)" fg:x="2036072128" fg:w="22044088"/><text x="19.9361%" y="863.50"></text></g><g><title>[unknown] (20,040,080 samples, 0.19%)</title><rect x="19.7055%" y="837" width="0.1938%" height="15" fill="rgb(249,43,39)" fg:x="2038076136" fg:w="20040080"/><text x="19.9555%" y="847.50"></text></g><g><title>[unknown] (8,016,032 samples, 0.08%)</title><rect x="19.8217%" y="821" width="0.0775%" height="15" fill="rgb(209,38,44)" fg:x="2050100184" fg:w="8016032"/><text x="20.0717%" y="831.50"></text></g><g><title>[unknown] (8,016,032 samples, 0.08%)</title><rect x="19.8217%" y="805" width="0.0775%" height="15" fill="rgb(236,212,23)" fg:x="2050100184" fg:w="8016032"/><text x="20.0717%" y="815.50"></text></g><g><title>[unknown] (6,012,024 samples, 0.06%)</title><rect x="19.8411%" y="789" width="0.0581%" height="15" fill="rgb(242,79,21)" fg:x="2052104192" fg:w="6012024"/><text x="20.0911%" y="799.50"></text></g><g><title>&lt;core::hash::sip::Hasher&lt;core::hash::sip::Sip13Rounds&gt; as core::hash::Hasher&gt;::write (2,004,008 samples, 0.02%)</title><rect x="19.8992%" y="1045" width="0.0194%" height="15" fill="rgb(211,96,35)" fg:x="2058116216" fg:w="2004008"/><text x="20.1492%" y="1055.50"></text></g><g><title>&lt;futures_util::sink::feed::Feed&lt;tokio_tungstenite::WebSocketStream&lt;tokio::net::tcp::stream::TcpStream&gt;, tungstenite::protocol::message::Message&gt; as core::future::future::Future&gt;::poll (6,012,024 samples, 0.06%)</title><rect x="19.9186%" y="1045" width="0.0581%" height="15" fill="rgb(253,215,40)" fg:x="2060120224" fg:w="6012024"/><text x="20.1686%" y="1055.50"></text></g><g><title>&lt;relayd::carrier::Conn&gt;::pump::{closure#0}::{closure#0} (8,016,032 samples, 0.08%)</title><rect x="19.9767%" y="1045" width="0.0775%" height="15" fill="rgb(211,81,21)" fg:x="2066132248" fg:w="8016032"/><text x="20.2267%" y="1055.50"></text></g><g><title>&lt;relayd::carrier::Conn&gt;::run::{closure#0} (2,004,008 samples, 0.02%)</title><rect x="20.0543%" y="1045" width="0.0194%" height="15" fill="rgb(208,190,38)" fg:x="2074148280" fg:w="2004008"/><text x="20.3043%" y="1055.50"></text></g><g><title>&lt;relayd::carrier::link::Link&gt;::recv::{closure#0} (12,024,048 samples, 0.12%)</title><rect x="20.0736%" y="1045" width="0.1163%" height="15" fill="rgb(235,213,38)" fg:x="2076152288" fg:w="12024048"/><text x="20.3236%" y="1055.50"></text></g><g><title>&lt;relayd::carrier::link::ws::WsLink&gt;::on_binary (2,004,008 samples, 0.02%)</title><rect x="20.1899%" y="1045" width="0.0194%" height="15" fill="rgb(237,122,38)" fg:x="2088176336" fg:w="2004008"/><text x="20.4399%" y="1055.50"></text></g><g><title>&lt;relayd::carrier::link::ws::WsLink&gt;::write_control::{closure#0} (4,008,016 samples, 0.04%)</title><rect x="20.2093%" y="1045" width="0.0388%" height="15" fill="rgb(244,218,35)" fg:x="2090180344" fg:w="4008016"/><text x="20.4593%" y="1055.50"></text></g><g><title>&lt;relayd::pool::Pool&gt;::take (6,012,024 samples, 0.06%)</title><rect x="20.2480%" y="1045" width="0.0581%" height="15" fill="rgb(240,68,47)" fg:x="2094188360" fg:w="6012024"/><text x="20.4980%" y="1055.50"></text></g><g><title>&lt;relayd::sched::Scheduler&gt;::next (56,112,224 samples, 0.54%)</title><rect x="20.3061%" y="1045" width="0.5425%" height="15" fill="rgb(210,16,53)" fg:x="2100200384" fg:w="56112224"/><text x="20.5561%" y="1055.50"></text></g><g><title>&lt;relayd::sched::Scheduler&gt;::push (2,004,008 samples, 0.02%)</title><rect x="20.8487%" y="1045" width="0.0194%" height="15" fill="rgb(235,124,12)" fg:x="2156312608" fg:w="2004008"/><text x="21.0987%" y="1055.50"></text></g><g><title>&lt;relayd::window::Window&gt;::available (4,008,016 samples, 0.04%)</title><rect x="20.8680%" y="1045" width="0.0388%" height="15" fill="rgb(224,169,11)" fg:x="2158316616" fg:w="4008016"/><text x="21.1180%" y="1055.50"></text></g><g><title>&lt;std::hash::random::RandomState as core::hash::BuildHasher&gt;::hash_one::&lt;&amp;u32&gt; (6,012,024 samples, 0.06%)</title><rect x="20.9068%" y="1045" width="0.0581%" height="15" fill="rgb(250,166,2)" fg:x="2162324632" fg:w="6012024"/><text x="21.1568%" y="1055.50"></text></g><g><title>&lt;tokio::net::tcp::stream::TcpStream&gt;::poll_read_priv (4,130,260,488 samples, 39.93%)</title><rect x="20.9649%" y="1045" width="39.9341%" height="15" fill="rgb(242,216,29)" fg:x="2168336656" fg:w="4130260488"/><text x="21.2149%" y="1055.50">&lt;tokio::net::tcp::stream::TcpStream&gt;::poll_read_priv</text></g><g><title>recv (4,116,232,432 samples, 39.80%)</title><rect x="21.1006%" y="1029" width="39.7985%" height="15" fill="rgb(230,116,27)" fg:x="2182364712" fg:w="4116232432"/><text x="21.3506%" y="1039.50">recv</text></g><g><title>[libc.so.6] (4,116,232,432 samples, 39.80%)</title><rect x="21.1006%" y="1013" width="39.7985%" height="15" fill="rgb(228,99,48)" fg:x="2182364712" fg:w="4116232432"/><text x="21.3506%" y="1023.50">[libc.so.6]</text></g><g><title>[unknown] (4,074,148,264 samples, 39.39%)</title><rect x="21.5075%" y="997" width="39.3916%" height="15" fill="rgb(253,11,6)" fg:x="2224448880" fg:w="4074148264"/><text x="21.7575%" y="1007.50">[unknown]</text></g><g><title>[unknown] (4,074,148,264 samples, 39.39%)</title><rect x="21.5075%" y="981" width="39.3916%" height="15" fill="rgb(247,143,39)" fg:x="2224448880" fg:w="4074148264"/><text x="21.7575%" y="991.50">[unknown]</text></g><g><title>[unknown] (4,010,020,008 samples, 38.77%)</title><rect x="22.1275%" y="965" width="38.7716%" height="15" fill="rgb(236,97,10)" fg:x="2288577136" fg:w="4010020008"/><text x="22.3775%" y="975.50">[unknown]</text></g><g><title>[unknown] (3,999,999,968 samples, 38.67%)</title><rect x="22.2244%" y="949" width="38.6747%" height="15" fill="rgb(233,208,19)" fg:x="2298597176" fg:w="3999999968"/><text x="22.4744%" y="959.50">[unknown]</text></g><g><title>[unknown] (3,985,971,912 samples, 38.54%)</title><rect x="22.3600%" y="933" width="38.5390%" height="15" fill="rgb(216,164,2)" fg:x="2312625232" fg:w="3985971912"/><text x="22.6100%" y="943.50">[unknown]</text></g><g><title>[unknown] (3,949,899,768 samples, 38.19%)</title><rect x="22.7088%" y="917" width="38.1903%" height="15" fill="rgb(220,129,5)" fg:x="2348697376" fg:w="3949899768"/><text x="22.9588%" y="927.50">[unknown]</text></g><g><title>[unknown] (3,921,843,656 samples, 37.92%)</title><rect x="22.9800%" y="901" width="37.9190%" height="15" fill="rgb(242,17,10)" fg:x="2376753488" fg:w="3921843656"/><text x="23.2300%" y="911.50">[unknown]</text></g><g><title>[unknown] (2,819,639,256 samples, 27.26%)</title><rect x="33.6369%" y="885" width="27.2622%" height="15" fill="rgb(242,107,0)" fg:x="3478957888" fg:w="2819639256"/><text x="33.8869%" y="895.50">[unknown]</text></g><g><title>[unknown] (1,607,214,416 samples, 15.54%)</title><rect x="45.3594%" y="869" width="15.5396%" height="15" fill="rgb(251,28,31)" fg:x="4691382728" fg:w="1607214416"/><text x="45.6094%" y="879.50">[unknown]</text></g><g><title>[unknown] (1,545,090,168 samples, 14.94%)</title><rect x="45.9601%" y="853" width="14.9390%" height="15" fill="rgb(233,223,10)" fg:x="4753506976" fg:w="1545090168"/><text x="46.2101%" y="863.50">[unknown]</text></g><g><title>[unknown] (1,523,046,080 samples, 14.73%)</title><rect x="46.1732%" y="837" width="14.7258%" height="15" fill="rgb(215,21,27)" fg:x="4775551064" fg:w="1523046080"/><text x="46.4232%" y="847.50">[unknown]</text></g><g><title>[unknown] (1,482,965,920 samples, 14.34%)</title><rect x="46.5607%" y="821" width="14.3383%" height="15" fill="rgb(232,23,21)" fg:x="4815631224" fg:w="1482965920"/><text x="46.8107%" y="831.50">[unknown]</text></g><g><title>[unknown] (1,460,921,832 samples, 14.13%)</title><rect x="46.7739%" y="805" width="14.1252%" height="15" fill="rgb(244,5,23)" fg:x="4837675312" fg:w="1460921832"/><text x="47.0239%" y="815.50">[unknown]</text></g><g><title>[unknown] (851,703,400 samples, 8.23%)</title><rect x="52.6642%" y="789" width="8.2348%" height="15" fill="rgb(226,81,46)" fg:x="5446893744" fg:w="851703400"/><text x="52.9142%" y="799.50">[unknown]</text></g><g><title>[unknown] (745,490,976 samples, 7.21%)</title><rect x="53.6911%" y="773" width="7.2079%" height="15" fill="rgb(247,70,30)" fg:x="5553106168" fg:w="745490976"/><text x="53.9411%" y="783.50">[unknown]</text></g><g><title>[unknown] (703,406,808 samples, 6.80%)</title><rect x="54.0980%" y="757" width="6.8010%" height="15" fill="rgb(212,68,19)" fg:x="5595190336" fg:w="703406808"/><text x="54.3480%" y="767.50">[unknown]</text></g><g><title>[unknown] (677,354,704 samples, 6.55%)</title><rect x="54.3499%" y="741" width="6.5491%" height="15" fill="rgb(240,187,13)" fg:x="5621242440" fg:w="677354704"/><text x="54.5999%" y="751.50">[unknown]</text></g><g><title>[unknown] (641,282,560 samples, 6.20%)</title><rect x="54.6987%" y="725" width="6.2003%" height="15" fill="rgb(223,113,26)" fg:x="5657314584" fg:w="641282560"/><text x="54.9487%" y="735.50">[unknown]</text></g><g><title>[unknown] (617,234,464 samples, 5.97%)</title><rect x="54.9312%" y="709" width="5.9678%" height="15" fill="rgb(206,192,2)" fg:x="5681362680" fg:w="617234464"/><text x="55.1812%" y="719.50">[unknown]</text></g><g><title>[unknown] (607,214,424 samples, 5.87%)</title><rect x="55.0281%" y="693" width="5.8710%" height="15" fill="rgb(241,108,4)" fg:x="5691382720" fg:w="607214424"/><text x="55.2781%" y="703.50">[unknow..</text></g><g><title>[unknown] (601,202,400 samples, 5.81%)</title><rect x="55.0862%" y="677" width="5.8128%" height="15" fill="rgb(247,173,49)" fg:x="5697394744" fg:w="601202400"/><text x="55.3362%" y="687.50">[unknow..</text></g><g><title>[unknown] (589,178,352 samples, 5.70%)</title><rect x="55.2025%" y="661" width="5.6966%" height="15" fill="rgb(224,114,35)" fg:x="5709418792" fg:w="589178352"/><text x="55.4525%" y="671.50">[unknow..</text></g><g><title>[unknown] (575,150,296 samples, 5.56%)</title><rect x="55.3381%" y="645" width="5.5609%" height="15" fill="rgb(245,159,27)" fg:x="5723446848" fg:w="575150296"/><text x="55.5881%" y="655.50">[unknow..</text></g><g><title>[unknown] (549,098,192 samples, 5.31%)</title><rect x="55.5900%" y="629" width="5.3090%" height="15" fill="rgb(245,172,44)" fg:x="5749498952" fg:w="549098192"/><text x="55.8400%" y="639.50">[unkno..</text></g><g><title>[unknown] (535,070,136 samples, 5.17%)</title><rect x="55.7256%" y="613" width="5.1734%" height="15" fill="rgb(236,23,11)" fg:x="5763527008" fg:w="535070136"/><text x="55.9756%" y="623.50">[unkno..</text></g><g><title>[unknown] (531,062,120 samples, 5.13%)</title><rect x="55.7644%" y="597" width="5.1347%" height="15" fill="rgb(205,117,38)" fg:x="5767535024" fg:w="531062120"/><text x="56.0144%" y="607.50">[unkno..</text></g><g><title>[unknown] (525,050,096 samples, 5.08%)</title><rect x="55.8225%" y="581" width="5.0765%" height="15" fill="rgb(237,72,25)" fg:x="5773547048" fg:w="525050096"/><text x="56.0725%" y="591.50">[unkno..</text></g><g><title>[unknown] (521,042,080 samples, 5.04%)</title><rect x="55.8613%" y="565" width="5.0378%" height="15" fill="rgb(244,70,9)" fg:x="5777555064" fg:w="521042080"/><text x="56.1113%" y="575.50">[unkno..</text></g><g><title>[unknown] (511,022,040 samples, 4.94%)</title><rect x="55.9581%" y="549" width="4.9409%" height="15" fill="rgb(217,125,39)" fg:x="5787575104" fg:w="511022040"/><text x="56.2081%" y="559.50">[unkno..</text></g><g><title>[unknown] (488,977,952 samples, 4.73%)</title><rect x="56.1713%" y="533" width="4.7278%" height="15" fill="rgb(235,36,10)" fg:x="5809619192" fg:w="488977952"/><text x="56.4213%" y="543.50">[unkno..</text></g><g><title>[unknown] (482,965,928 samples, 4.67%)</title><rect x="56.2294%" y="517" width="4.6696%" height="15" fill="rgb(251,123,47)" fg:x="5815631216" fg:w="482965928"/><text x="56.4794%" y="527.50">[unkn..</text></g><g><title>[unknown] (476,953,904 samples, 4.61%)</title><rect x="56.2875%" y="501" width="4.6115%" height="15" fill="rgb(221,13,13)" fg:x="5821643240" fg:w="476953904"/><text x="56.5375%" y="511.50">[unkn..</text></g><g><title>[unknown] (474,949,896 samples, 4.59%)</title><rect x="56.3069%" y="485" width="4.5921%" height="15" fill="rgb(238,131,9)" fg:x="5823647248" fg:w="474949896"/><text x="56.5569%" y="495.50">[unkn..</text></g><g><title>[unknown] (454,909,816 samples, 4.40%)</title><rect x="56.5007%" y="469" width="4.3984%" height="15" fill="rgb(211,50,8)" fg:x="5843687328" fg:w="454909816"/><text x="56.7507%" y="479.50">[unkn..</text></g><g><title>[unknown] (422,845,688 samples, 4.09%)</title><rect x="56.8107%" y="453" width="4.0884%" height="15" fill="rgb(245,182,24)" fg:x="5875751456" fg:w="422845688"/><text x="57.0607%" y="463.50">[unk..</text></g><g><title>[unknown] (412,825,648 samples, 3.99%)</title><rect x="56.9076%" y="437" width="3.9915%" height="15" fill="rgb(242,14,37)" fg:x="5885771496" fg:w="412825648"/><text x="57.1576%" y="447.50">[unk..</text></g><g><title>[unknown] (390,781,560 samples, 3.78%)</title><rect x="57.1207%" y="421" width="3.7783%" height="15" fill="rgb(246,228,12)" fg:x="5907815584" fg:w="390781560"/><text x="57.3707%" y="431.50">[unk..</text></g><g><title>[unknown] (366,733,464 samples, 3.55%)</title><rect x="57.3532%" y="405" width="3.5458%" height="15" fill="rgb(213,55,15)" fg:x="5931863680" fg:w="366733464"/><text x="57.6032%" y="415.50">[unk..</text></g><g><title>[unknown] (342,685,368 samples, 3.31%)</title><rect x="57.5857%" y="389" width="3.3133%" height="15" fill="rgb(209,9,3)" fg:x="5955911776" fg:w="342685368"/><text x="57.8357%" y="399.50">[un..</text></g><g><title>[unknown] (326,653,304 samples, 3.16%)</title><rect x="57.7407%" y="373" width="3.1583%" height="15" fill="rgb(230,59,30)" fg:x="5971943840" fg:w="326653304"/><text x="57.9907%" y="383.50">[un..</text></g><g><title>[unknown] (298,597,192 samples, 2.89%)</title><rect x="58.0120%" y="357" width="2.8870%" height="15" fill="rgb(209,121,21)" fg:x="5999999952" fg:w="298597192"/><text x="58.2620%" y="367.50">[u..</text></g><g><title>[unknown] (258,517,032 samples, 2.50%)</title><rect x="58.3995%" y="341" width="2.4995%" height="15" fill="rgb(220,109,13)" fg:x="6040080112" fg:w="258517032"/><text x="58.6495%" y="351.50">[u..</text></g><g><title>[unknown] (198,396,792 samples, 1.92%)</title><rect x="58.9808%" y="325" width="1.9182%" height="15" fill="rgb(232,18,1)" fg:x="6100200352" fg:w="198396792"/><text x="59.2308%" y="335.50">[..</text></g><g><title>[unknown] (156,312,624 samples, 1.51%)</title><rect x="59.3877%" y="309" width="1.5113%" height="15" fill="rgb(215,41,42)" fg:x="6142284520" fg:w="156312624"/><text x="59.6377%" y="319.50"></text></g><g><title>[unknown] (138,276,552 samples, 1.34%)</title><rect x="59.5621%" y="293" width="1.3370%" height="15" fill="rgb(224,123,36)" fg:x="6160320592" fg:w="138276552"/><text x="59.8121%" y="303.50"></text></g><g><title>[unknown] (128,256,512 samples, 1.24%)</title><rect x="59.6590%" y="277" width="1.2401%" height="15" fill="rgb(240,125,3)" fg:x="6170340632" fg:w="128256512"/><text x="59.9090%" y="287.50"></text></g><g><title>[unknown] (120,240,480 samples, 1.16%)</title><rect x="59.7365%" y="261" width="1.1626%" height="15" fill="rgb(205,98,50)" fg:x="6178356664" fg:w="120240480"/><text x="59.9865%" y="271.50"></text></g><g><title>[unknown] (102,204,408 samples, 0.99%)</title><rect x="59.9109%" y="245" width="0.9882%" height="15" fill="rgb(205,185,37)" fg:x="6196392736" fg:w="102204408"/><text x="60.1609%" y="255.50"></text></g><g><title>[unknown] (98,196,392 samples, 0.95%)</title><rect x="59.9496%" y="229" width="0.9494%" height="15" fill="rgb(238,207,15)" fg:x="6200400752" fg:w="98196392"/><text x="60.1996%" y="239.50"></text></g><g><title>[unknown] (90,180,360 samples, 0.87%)</title><rect x="60.0271%" y="213" width="0.8719%" height="15" fill="rgb(213,199,42)" fg:x="6208416784" fg:w="90180360"/><text x="60.2771%" y="223.50"></text></g><g><title>[unknown] (86,172,344 samples, 0.83%)</title><rect x="60.0659%" y="197" width="0.8332%" height="15" fill="rgb(235,201,11)" fg:x="6212424800" fg:w="86172344"/><text x="60.3159%" y="207.50"></text></g><g><title>[unknown] (74,148,296 samples, 0.72%)</title><rect x="60.1821%" y="181" width="0.7169%" height="15" fill="rgb(207,46,11)" fg:x="6224448848" fg:w="74148296"/><text x="60.4321%" y="191.50"></text></g><g><title>[unknown] (66,132,264 samples, 0.64%)</title><rect x="60.2596%" y="165" width="0.6394%" height="15" fill="rgb(241,35,35)" fg:x="6232464880" fg:w="66132264"/><text x="60.5096%" y="175.50"></text></g><g><title>[unknown] (60,120,240 samples, 0.58%)</title><rect x="60.3178%" y="149" width="0.5813%" height="15" fill="rgb(243,32,47)" fg:x="6238476904" fg:w="60120240"/><text x="60.5678%" y="159.50"></text></g><g><title>[unknown] (56,112,224 samples, 0.54%)</title><rect x="60.3565%" y="133" width="0.5425%" height="15" fill="rgb(247,202,23)" fg:x="6242484920" fg:w="56112224"/><text x="60.6065%" y="143.50"></text></g><g><title>[unknown] (52,104,208 samples, 0.50%)</title><rect x="60.3953%" y="117" width="0.5038%" height="15" fill="rgb(219,102,11)" fg:x="6246492936" fg:w="52104208"/><text x="60.6453%" y="127.50"></text></g><g><title>[unknown] (46,092,184 samples, 0.45%)</title><rect x="60.4534%" y="101" width="0.4457%" height="15" fill="rgb(243,110,44)" fg:x="6252504960" fg:w="46092184"/><text x="60.7034%" y="111.50"></text></g><g><title>[unknown] (40,080,160 samples, 0.39%)</title><rect x="60.5115%" y="85" width="0.3875%" height="15" fill="rgb(222,74,54)" fg:x="6258516984" fg:w="40080160"/><text x="60.7615%" y="95.50"></text></g><g><title>[unknown] (20,040,080 samples, 0.19%)</title><rect x="60.7053%" y="69" width="0.1938%" height="15" fill="rgb(216,99,12)" fg:x="6278557064" fg:w="20040080"/><text x="60.9553%" y="79.50"></text></g><g><title>[unknown] (6,012,024 samples, 0.06%)</title><rect x="60.8409%" y="53" width="0.0581%" height="15" fill="rgb(226,22,26)" fg:x="6292585120" fg:w="6012024"/><text x="61.0909%" y="63.50"></text></g><g><title>[unknown] (2,004,008 samples, 0.02%)</title><rect x="60.8797%" y="37" width="0.0194%" height="15" fill="rgb(217,163,10)" fg:x="6296593136" fg:w="2004008"/><text x="61.1297%" y="47.50"></text></g><g><title>&lt;tokio::net::tcp::stream::TcpStream&gt;::poll_write_priv (3,705,410,792 samples, 35.83%)</title><rect x="60.8991%" y="1045" width="35.8264%" height="15" fill="rgb(213,25,53)" fg:x="6298597144" fg:w="3705410792"/><text x="61.1491%" y="1055.50">&lt;tokio::net::tcp::stream::TcpStream&gt;::poll_write_priv</text></g><g><title>send (3,703,406,784 samples, 35.81%)</title><rect x="60.9184%" y="1029" width="35.8070%" height="15" fill="rgb(252,105,26)" fg:x="6300601152" fg:w="3703406784"/><text x="61.1684%" y="1039.50">send</text></g><g><title>[libc.so.6] (3,703,406,784 samples, 35.81%)</title><rect x="60.9184%" y="1013" width="35.8070%" height="15" fill="rgb(220,39,43)" fg:x="6300601152" fg:w="3703406784"/><text x="61.1684%" y="1023.50">[libc.so.6]</text></g><g><title>[unknown] (3,677,354,680 samples, 35.56%)</title><rect x="61.1703%" y="997" width="35.5551%" height="15" fill="rgb(229,68,48)" fg:x="6326653256" fg:w="3677354680"/><text x="61.4203%" y="1007.50">[unknown]</text></g><g><title>[unknown] (3,677,354,680 samples, 35.56%)</title><rect x="61.1703%" y="981" width="35.5551%" height="15" fill="rgb(252,8,32)" fg:x="6326653256" fg:w="3677354680"/><text x="61.4203%" y="991.50">[unknown]</text></g><g><title>[unknown] (3,643,286,544 samples, 35.23%)</title><rect x="61.4997%" y="965" width="35.2257%" height="15" fill="rgb(223,20,43)" fg:x="6360721392" fg:w="3643286544"/><text x="61.7497%" y="975.50">[unknown]</text></g><g><title>[unknown] (3,627,254,480 samples, 35.07%)</title><rect x="61.6547%" y="949" width="35.0707%" height="15" fill="rgb(229,81,49)" fg:x="6376753456" fg:w="3627254480"/><text x="61.9047%" y="959.50">[unknown]</text></g><g><title>[unknown] (3,609,218,408 samples, 34.90%)</title><rect x="61.8291%" y="933" width="34.8963%" height="15" fill="rgb(236,28,36)" fg:x="6394789528" fg:w="3609218408"/><text x="62.0791%" y="943.50">[unknown]</text></g><g><title>[unknown] (3,583,166,304 samples, 34.64%)</title><rect x="62.0810%" y="917" width="34.6444%" height="15" fill="rgb(249,185,26)" fg:x="6420841632" fg:w="3583166304"/><text x="62.3310%" y="927.50">[unknown]</text></g><g><title>[unknown] (3,557,114,200 samples, 34.39%)</title><rect x="62.3329%" y="901" width="34.3926%" height="15" fill="rgb(249,174,33)" fg:x="6446893736" fg:w="3557114200"/><text x="62.5829%" y="911.50">[unknown]</text></g><g><title>[unknown] (2,869,739,456 samples, 27.75%)</title><rect x="68.9789%" y="885" width="27.7466%" height="15" fill="rgb(233,201,37)" fg:x="7134268480" fg:w="2869739456"/><text x="69.2289%" y="895.50">[unknown]</text></g><g><title>[unknown] (2,164,328,640 samples, 20.93%)</title><rect x="75.7993%" y="869" width="20.9262%" height="15" fill="rgb(221,78,26)" fg:x="7839679296" fg:w="2164328640"/><text x="76.0493%" y="879.50">[unknown]</text></g><g><title>[unknown] (2,136,272,528 samples, 20.65%)</title><rect x="76.0705%" y="853" width="20.6549%" height="15" fill="rgb(250,127,30)" fg:x="7867735408" fg:w="2136272528"/><text x="76.3205%" y="863.50">[unknown]</text></g><g><title>[unknown] (1,845,691,368 samples, 17.85%)</title><rect x="78.8801%" y="837" width="17.8454%" height="15" fill="rgb(230,49,44)" fg:x="8158316568" fg:w="1845691368"/><text x="79.1301%" y="847.50">[unknown]</text></g><g><title>[unknown] (1,761,523,032 samples, 17.03%)</title><rect x="79.6939%" y="821" width="17.0316%" height="15" fill="rgb(229,67,23)" fg:x="8242484904" fg:w="1761523032"/><text x="79.9439%" y="831.50">[unknown]</text></g><g><title>[unknown] (1,697,394,776 samples, 16.41%)</title><rect x="80.3139%" y="805" width="16.4115%" height="15" fill="rgb(249,83,47)" fg:x="8306613160" fg:w="1697394776"/><text x="80.5639%" y="815.50">[unknown]</text></g><g><title>[unknown] (1,643,286,560 samples, 15.89%)</title><rect x="80.8370%" y="789" width="15.8884%" height="15" fill="rgb(215,43,3)" fg:x="8360721376" fg:w="1643286560"/><text x="81.0870%" y="799.50">[unknown]</text></g><g><title>[unknown] (1,591,182,352 samples, 15.38%)</title><rect x="81.3408%" y="773" width="15.3846%" height="15" fill="rgb(238,154,13)" fg:x="8412825584" fg:w="1591182352"/><text x="81.5908%" y="783.50">[unknown]</text></g><g><title>[unknown] (1,549,098,184 samples, 14.98%)</title><rect x="81.7477%" y="757" width="14.9777%" height="15" fill="rgb(219,56,2)" fg:x="8454909752" fg:w="1549098184"/><text x="81.9977%" y="767.50">[unknown]</text></g><g><title>[unknown] (891,783,560 samples, 8.62%)</title><rect x="88.1031%" y="741" width="8.6224%" height="15" fill="rgb(233,0,4)" fg:x="9112224376" fg:w="891783560"/><text x="88.3531%" y="751.50">[unknown]</text></g><g><title>[unknown] (873,747,488 samples, 8.45%)</title><rect x="88.2775%" y="725" width="8.4480%" height="15" fill="rgb(235,30,7)" fg:x="9130260448" fg:w="873747488"/><text x="88.5275%" y="735.50">[unknown]</text></g><g><title>[unknown] (831,663,320 samples, 8.04%)</title><rect x="88.6844%" y="709" width="8.0411%" height="15" fill="rgb(250,79,13)" fg:x="9172344616" fg:w="831663320"/><text x="88.9344%" y="719.50">[unknown]</text></g><g><title>[unknown] (797,595,184 samples, 7.71%)</title><rect x="89.0138%" y="693" width="7.7117%" height="15" fill="rgb(211,146,34)" fg:x="9206412752" fg:w="797595184"/><text x="89.2638%" y="703.50">[unknown]</text></g><g><title>[unknown] (755,511,016 samples, 7.30%)</title><rect x="89.4207%" y="677" width="7.3048%" height="15" fill="rgb(228,22,38)" fg:x="9248496920" fg:w="755511016"/><text x="89.6707%" y="687.50">[unknown]</text></g><g><title>[unknown] (723,446,888 samples, 6.99%)</title><rect x="89.7307%" y="661" width="6.9948%" height="15" fill="rgb(235,168,5)" fg:x="9280561048" fg:w="723446888"/><text x="89.9807%" y="671.50">[unknown]</text></g><g><title>[unknown] (703,406,808 samples, 6.80%)</title><rect x="89.9244%" y="645" width="6.8010%" height="15" fill="rgb(221,155,16)" fg:x="9300601128" fg:w="703406808"/><text x="90.1744%" y="655.50">[unknown]</text></g><g><title>[unknown] (691,382,760 samples, 6.68%)</title><rect x="90.0407%" y="629" width="6.6848%" height="15" fill="rgb(215,215,53)" fg:x="9312625176" fg:w="691382760"/><text x="90.2907%" y="639.50">[unknown]</text></g><g><title>[unknown] (685,370,736 samples, 6.63%)</title><rect x="90.0988%" y="613" width="6.6266%" height="15" fill="rgb(223,4,10)" fg:x="9318637200" fg:w="685370736"/><text x="90.3488%" y="623.50">[unknown]</text></g><g><title>[unknown] (669,338,672 samples, 6.47%)</title><rect x="90.2538%" y="597" width="6.4716%" height="15" fill="rgb(234,103,6)" fg:x="9334669264" fg:w="669338672"/><text x="90.5038%" y="607.50">[unknown]</text></g><g><title>[unknown] (645,290,576 samples, 6.24%)</title><rect x="90.4863%" y="581" width="6.2391%" height="15" fill="rgb(227,97,0)" fg:x="9358717360" fg:w="645290576"/><text x="90.7363%" y="591.50">[unknown]</text></g><g><title>[unknown] (605,210,416 samples, 5.85%)</title><rect x="90.8739%" y="565" width="5.8516%" height="15" fill="rgb(234,150,53)" fg:x="9398797520" fg:w="605210416"/><text x="91.1239%" y="575.50">[unknow..</text></g><g><title>[unknown] (585,170,336 samples, 5.66%)</title><rect x="91.0676%" y="549" width="5.6578%" height="15" fill="rgb(228,201,54)" fg:x="9418837600" fg:w="585170336"/><text x="91.3176%" y="559.50">[unknow..</text></g><g><title>[unknown] (571,142,280 samples, 5.52%)</title><rect x="91.2033%" y="533" width="5.5222%" height="15" fill="rgb(222,22,37)" fg:x="9432865656" fg:w="571142280"/><text x="91.4533%" y="543.50">[unknow..</text></g><g><title>[unknown] (555,110,216 samples, 5.37%)</title><rect x="91.3583%" y="517" width="5.3672%" height="15" fill="rgb(237,53,32)" fg:x="9448897720" fg:w="555110216"/><text x="91.6083%" y="527.50">[unknow..</text></g><g><title>[unknown] (515,030,056 samples, 4.98%)</title><rect x="91.7458%" y="501" width="4.9797%" height="15" fill="rgb(233,25,53)" fg:x="9488977880" fg:w="515030056"/><text x="91.9958%" y="511.50">[unkno..</text></g><g><title>[unknown] (468,937,872 samples, 4.53%)</title><rect x="92.1914%" y="485" width="4.5340%" height="15" fill="rgb(210,40,34)" fg:x="9535070064" fg:w="468937872"/><text x="92.4414%" y="495.50">[unkn..</text></g><g><title>[unknown] (436,873,744 samples, 4.22%)</title><rect x="92.5015%" y="469" width="4.2240%" height="15" fill="rgb(241,220,44)" fg:x="9567134192" fg:w="436873744"/><text x="92.7515%" y="479.50">[unkn..</text></g><g><title>[unknown] (412,825,648 samples, 3.99%)</title><rect x="92.7340%" y="453" width="3.9915%" height="15" fill="rgb(235,28,35)" fg:x="9591182288" fg:w="412825648"/><text x="92.9840%" y="463.50">[unk..</text></g><g><title>[unknown] (390,781,560 samples, 3.78%)</title><rect x="92.9471%" y="437" width="3.7783%" height="15" fill="rgb(210,56,17)" fg:x="9613226376" fg:w="390781560"/><text x="93.1971%" y="447.50">[unk..</text></g><g><title>[unknown] (358,717,432 samples, 3.47%)</title><rect x="93.2571%" y="421" width="3.4683%" height="15" fill="rgb(224,130,29)" fg:x="9645290504" fg:w="358717432"/><text x="93.5071%" y="431.50">[un..</text></g><g><title>[unknown] (314,629,256 samples, 3.04%)</title><rect x="93.6834%" y="405" width="3.0420%" height="15" fill="rgb(235,212,8)" fg:x="9689378680" fg:w="314629256"/><text x="93.9334%" y="415.50">[un..</text></g><g><title>[unknown] (268,537,072 samples, 2.60%)</title><rect x="94.1290%" y="389" width="2.5964%" height="15" fill="rgb(223,33,50)" fg:x="9735470864" fg:w="268537072"/><text x="94.3790%" y="399.50">[u..</text></g><g><title>[unknown] (236,472,944 samples, 2.29%)</title><rect x="94.4391%" y="373" width="2.2864%" height="15" fill="rgb(219,149,13)" fg:x="9767534992" fg:w="236472944"/><text x="94.6891%" y="383.50">[..</text></g><g><title>[unknown] (216,432,864 samples, 2.09%)</title><rect x="94.6328%" y="357" width="2.0926%" height="15" fill="rgb(250,156,29)" fg:x="9787575072" fg:w="216432864"/><text x="94.8828%" y="367.50">[..</text></g><g><title>[unknown] (44,088,176 samples, 0.43%)</title><rect x="96.2992%" y="341" width="0.4263%" height="15" fill="rgb(216,193,19)" fg:x="9959919760" fg:w="44088176"/><text x="96.5492%" y="351.50"></text></g><g><title>[unknown] (18,036,072 samples, 0.17%)</title><rect x="96.5511%" y="325" width="0.1744%" height="15" fill="rgb(216,135,14)" fg:x="9985971864" fg:w="18036072"/><text x="96.8011%" y="335.50"></text></g><g><title>[unknown] (12,024,048 samples, 0.12%)</title><rect x="96.6092%" y="309" width="0.1163%" height="15" fill="rgb(241,47,5)" fg:x="9991983888" fg:w="12024048"/><text x="96.8592%" y="319.50"></text></g><g><title>[unknown] (10,020,040 samples, 0.10%)</title><rect x="96.6286%" y="293" width="0.0969%" height="15" fill="rgb(233,42,35)" fg:x="9993987896" fg:w="10020040"/><text x="96.8786%" y="303.50"></text></g><g><title>[unknown] (10,020,040 samples, 0.10%)</title><rect x="96.6286%" y="277" width="0.0969%" height="15" fill="rgb(231,13,6)" fg:x="9993987896" fg:w="10020040"/><text x="96.8786%" y="287.50"></text></g><g><title>[unknown] (10,020,040 samples, 0.10%)</title><rect x="96.6286%" y="261" width="0.0969%" height="15" fill="rgb(207,181,40)" fg:x="9993987896" fg:w="10020040"/><text x="96.8786%" y="271.50"></text></g><g><title>[unknown] (8,016,032 samples, 0.08%)</title><rect x="96.6479%" y="245" width="0.0775%" height="15" fill="rgb(254,173,49)" fg:x="9995991904" fg:w="8016032"/><text x="96.8979%" y="255.50"></text></g><g><title>[unknown] (6,012,024 samples, 0.06%)</title><rect x="96.6673%" y="229" width="0.0581%" height="15" fill="rgb(221,1,38)" fg:x="9997995912" fg:w="6012024"/><text x="96.9173%" y="239.50"></text></g><g><title>[unknown] (4,008,016 samples, 0.04%)</title><rect x="96.6867%" y="213" width="0.0388%" height="15" fill="rgb(206,124,46)" fg:x="9999999920" fg:w="4008016"/><text x="96.9367%" y="223.50"></text></g><g><title>[unknown] (2,004,008 samples, 0.02%)</title><rect x="96.7061%" y="197" width="0.0194%" height="15" fill="rgb(249,21,11)" fg:x="10002003928" fg:w="2004008"/><text x="96.9561%" y="207.50"></text></g><g><title>[unknown] (2,004,008 samples, 0.02%)</title><rect x="96.7061%" y="181" width="0.0194%" height="15" fill="rgb(222,201,40)" fg:x="10002003928" fg:w="2004008"/><text x="96.9561%" y="191.50"></text></g><g><title>[unknown] (2,004,008 samples, 0.02%)</title><rect x="96.7061%" y="165" width="0.0194%" height="15" fill="rgb(235,61,29)" fg:x="10002003928" fg:w="2004008"/><text x="96.9561%" y="175.50"></text></g><g><title>&lt;tokio::sync::notify::NotifiedProject&gt;::poll_notified (6,012,024 samples, 0.06%)</title><rect x="96.7254%" y="1045" width="0.0581%" height="15" fill="rgb(219,207,3)" fg:x="10004007936" fg:w="6012024"/><text x="96.9754%" y="1055.50"></text></g><g><title>&lt;tungstenite::protocol::WebSocketContext&gt;::buffer_frame::&lt;tokio_tungstenite::compat::AllowStd&lt;tokio::net::tcp::stream::TcpStream&gt;&gt; (8,016,032 samples, 0.08%)</title><rect x="96.7836%" y="1045" width="0.0775%" height="15" fill="rgb(222,56,46)" fg:x="10010019960" fg:w="8016032"/><text x="97.0336%" y="1055.50"></text></g><g><title>&lt;tungstenite::protocol::frame::frame::Frame&gt;::format_into_buf (8,016,032 samples, 0.08%)</title><rect x="96.8611%" y="1045" width="0.0775%" height="15" fill="rgb(239,76,54)" fg:x="10018035992" fg:w="8016032"/><text x="97.1111%" y="1055.50"></text></g><g><title>[libc.so.6] (12,024,048 samples, 0.12%)</title><rect x="96.9386%" y="1045" width="0.1163%" height="15" fill="rgb(231,124,27)" fg:x="10026052024" fg:w="12024048"/><text x="97.1886%" y="1055.50"></text></g><g><title>&lt;relayd::carrier::Conn&gt;::run::{closure#0} (8,016,032 samples, 0.08%)</title><rect x="97.0548%" y="1029" width="0.0775%" height="15" fill="rgb(249,195,6)" fg:x="10038076072" fg:w="8016032"/><text x="97.3048%" y="1039.50"></text></g><g><title>&lt;std::sys::pal::unix::time::Timespec&gt;::now (4,008,016 samples, 0.04%)</title><rect x="97.0936%" y="1013" width="0.0388%" height="15" fill="rgb(237,174,47)" fg:x="10042084088" fg:w="4008016"/><text x="97.3436%" y="1023.50"></text></g><g><title>clock_gettime (4,008,016 samples, 0.04%)</title><rect x="97.0936%" y="997" width="0.0388%" height="15" fill="rgb(206,201,31)" fg:x="10042084088" fg:w="4008016"/><text x="97.3436%" y="1007.50"></text></g><g><title>[[vdso]] (4,008,016 samples, 0.04%)</title><rect x="97.0936%" y="981" width="0.0388%" height="15" fill="rgb(231,57,52)" fg:x="10042084088" fg:w="4008016"/><text x="97.3436%" y="991.50"></text></g><g><title>&lt;tokio::net::tcp::stream::TcpStream&gt;::poll_write_priv (2,004,008 samples, 0.02%)</title><rect x="97.1323%" y="1029" width="0.0194%" height="15" fill="rgb(248,177,22)" fg:x="10046092104" fg:w="2004008"/><text x="97.3823%" y="1039.50"></text></g><g><title>&lt;tokio::time::sleep::Sleep&gt;::reset (2,004,008 samples, 0.02%)</title><rect x="97.1517%" y="1029" width="0.0194%" height="15" fill="rgb(215,211,37)" fg:x="10048096112" fg:w="2004008"/><text x="97.4017%" y="1039.50"></text></g><g><title>&lt;tokio_tungstenite::compat::AllowStd&lt;tokio::net::tcp::stream::TcpStream&gt; as core::io::write::Write&gt;::write (2,004,008 samples, 0.02%)</title><rect x="97.1711%" y="1029" width="0.0194%" height="15" fill="rgb(241,128,51)" fg:x="10050100120" fg:w="2004008"/><text x="97.4211%" y="1039.50"></text></g><g><title>&lt;relayd::carrier::Conn&gt;::on_frame::{closure#0} (16,032,064 samples, 0.16%)</title><rect x="97.2680%" y="997" width="0.1550%" height="15" fill="rgb(227,165,31)" fg:x="10060120160" fg:w="16032064"/><text x="97.5180%" y="1007.50"></text></g><g><title>&lt;relayd::carrier::Conn&gt;::pump::{closure#0} (2,004,008 samples, 0.02%)</title><rect x="97.4230%" y="997" width="0.0194%" height="15" fill="rgb(228,167,24)" fg:x="10076152224" fg:w="2004008"/><text x="97.6730%" y="1007.50"></text></g><g><title>&lt;relayd::window::Window&gt;::grant (2,004,008 samples, 0.02%)</title><rect x="97.4424%" y="997" width="0.0194%" height="15" fill="rgb(228,143,12)" fg:x="10078156232" fg:w="2004008"/><text x="97.6924%" y="1007.50"></text></g><g><title>&lt;tokio::sync::notify::NotifyGuard&gt;::notify_waiters (6,012,024 samples, 0.06%)</title><rect x="97.4617%" y="997" width="0.0581%" height="15" fill="rgb(249,149,8)" fg:x="10080160240" fg:w="6012024"/><text x="97.7117%" y="1007.50"></text></g><g><title>core::ptr::drop_glue::&lt;&lt;relayd::carrier::Conn&gt;::pump::{closure#0}&gt; (2,004,008 samples, 0.02%)</title><rect x="97.5199%" y="997" width="0.0194%" height="15" fill="rgb(243,35,44)" fg:x="10086172264" fg:w="2004008"/><text x="97.7699%" y="1007.50"></text></g><g><title>core::ptr::drop_glue::&lt;relayd::session::StreamSlot&gt; (2,004,008 samples, 0.02%)</title><rect x="97.5392%" y="997" width="0.0194%" height="15" fill="rgb(246,89,9)" fg:x="10088176272" fg:w="2004008"/><text x="97.7892%" y="1007.50"></text></g><g><title>&lt;relayd::carrier::Conn&gt;::run::{closure#0} (40,080,160 samples, 0.39%)</title><rect x="97.1905%" y="1013" width="0.3875%" height="15" fill="rgb(233,213,13)" fg:x="10052104128" fg:w="40080160"/><text x="97.4405%" y="1023.50"></text></g><g><title>wtp::frame::get_u32 (2,004,008 samples, 0.02%)</title><rect x="97.5586%" y="997" width="0.0194%" height="15" fill="rgb(233,141,41)" fg:x="10090180280" fg:w="2004008"/><text x="97.8086%" y="1007.50"></text></g><g><title>cfree (2,004,008 samples, 0.02%)</title><rect x="97.5780%" y="1013" width="0.0194%" height="15" fill="rgb(239,167,4)" fg:x="10092184288" fg:w="2004008"/><text x="97.8280%" y="1023.50"></text></g><g><title>[unknown] (44,088,176 samples, 0.43%)</title><rect x="97.1905%" y="1029" width="0.4263%" height="15" fill="rgb(209,217,16)" fg:x="10052104128" fg:w="44088176"/><text x="97.4405%" y="1039.50"></text></g><g><title>relayd::codec::decode_message (2,004,008 samples, 0.02%)</title><rect x="97.5974%" y="1013" width="0.0194%" height="15" fill="rgb(219,88,35)" fg:x="10094188296" fg:w="2004008"/><text x="97.8474%" y="1023.50"></text></g><g><title>[unknown] (60,120,240 samples, 0.58%)</title><rect x="97.0548%" y="1045" width="0.5813%" height="15" fill="rgb(220,193,23)" fg:x="10038076072" fg:w="60120240"/><text x="97.3048%" y="1055.50"></text></g><g><title>tokio_tungstenite::compat::cvt::&lt;()&gt; (2,004,008 samples, 0.02%)</title><rect x="97.6167%" y="1029" width="0.0194%" height="15" fill="rgb(230,90,52)" fg:x="10096192304" fg:w="2004008"/><text x="97.8667%" y="1039.50"></text></g><g><title>bytes::bytes::shallow_clone_vec (6,012,024 samples, 0.06%)</title><rect x="97.6361%" y="1045" width="0.0581%" height="15" fill="rgb(252,106,19)" fg:x="10098196312" fg:w="6012024"/><text x="97.8861%" y="1055.50"></text></g><g><title>[libc.so.6] (6,012,024 samples, 0.06%)</title><rect x="97.6361%" y="1029" width="0.0581%" height="15" fill="rgb(206,74,20)" fg:x="10098196312" fg:w="6012024"/><text x="97.8861%" y="1039.50"></text></g><g><title>[libc.so.6] (4,008,016 samples, 0.04%)</title><rect x="97.6555%" y="1013" width="0.0388%" height="15" fill="rgb(230,138,44)" fg:x="10100200320" fg:w="4008016"/><text x="97.9055%" y="1023.50"></text></g><g><title>[libc.so.6] (2,004,008 samples, 0.02%)</title><rect x="97.6749%" y="997" width="0.0194%" height="15" fill="rgb(235,182,43)" fg:x="10102204328" fg:w="2004008"/><text x="97.9249%" y="1007.50"></text></g><g><title>cfree (6,012,024 samples, 0.06%)</title><rect x="97.6942%" y="1045" width="0.0581%" height="15" fill="rgb(242,16,51)" fg:x="10104208336" fg:w="6012024"/><text x="97.9442%" y="1055.50"></text></g><g><title>malloc (8,016,032 samples, 0.08%)</title><rect x="97.7524%" y="1045" width="0.0775%" height="15" fill="rgb(248,9,4)" fg:x="10110220360" fg:w="8016032"/><text x="98.0024%" y="1055.50"></text></g><g><title>recv (4,008,016 samples, 0.04%)</title><rect x="97.8299%" y="1045" width="0.0388%" height="15" fill="rgb(210,31,22)" fg:x="10118236392" fg:w="4008016"/><text x="98.0799%" y="1055.50"></text></g><g><title>send (2,004,008 samples, 0.02%)</title><rect x="97.8686%" y="1045" width="0.0194%" height="15" fill="rgb(239,54,39)" fg:x="10122244408" fg:w="2004008"/><text x="98.1186%" y="1055.50"></text></g><g><title>&lt;tokio::sync::mpsc::unbounded::UnboundedReceiver&lt;relayd::session::StreamCtl&gt;&gt;::recv::{closure#0} (4,008,016 samples, 0.04%)</title><rect x="97.8880%" y="1013" width="0.0388%" height="15" fill="rgb(230,99,41)" fg:x="10124248416" fg:w="4008016"/><text x="98.1380%" y="1023.50"></text></g><g><title>[unknown] (8,074,148,232 samples, 78.07%)</title><rect x="19.8992%" y="1061" width="78.0663%" height="15" fill="rgb(253,106,12)" fg:x="2058116216" fg:w="8074148232"/><text x="20.1492%" y="1071.50">[unknown]</text></g><g><title>tokio::runtime::task::waker::wake_by_val (8,016,032 samples, 0.08%)</title><rect x="97.8880%" y="1045" width="0.0775%" height="15" fill="rgb(213,46,41)" fg:x="10124248416" fg:w="8016032"/><text x="98.1380%" y="1055.50"></text></g><g><title>[unknown] (8,016,032 samples, 0.08%)</title><rect x="97.8880%" y="1029" width="0.0775%" height="15" fill="rgb(215,133,35)" fg:x="10124248416" fg:w="8016032"/><text x="98.1380%" y="1039.50"></text></g><g><title>&lt;tokio_tungstenite::WebSocketStream&lt;tokio::net::tcp::stream::TcpStream&gt; as futures_sink::Sink&lt;tungstenite::protocol::message::Message&gt;&gt;::poll_flush (4,008,016 samples, 0.04%)</title><rect x="97.9268%" y="1013" width="0.0388%" height="15" fill="rgb(213,28,5)" fg:x="10128256432" fg:w="4008016"/><text x="98.1768%" y="1023.50"></text></g><g><title>bytes::bytes::owned_drop::&lt;relayd::pool::Reusable&gt; (18,036,072 samples, 0.17%)</title><rect x="97.9655%" y="1061" width="0.1744%" height="15" fill="rgb(215,77,49)" fg:x="10132264448" fg:w="18036072"/><text x="98.2155%" y="1071.50"></text></g><g><title>bytes::bytes::promotable_even_clone (2,004,008 samples, 0.02%)</title><rect x="98.1399%" y="1061" width="0.0194%" height="15" fill="rgb(248,100,22)" fg:x="10150300520" fg:w="2004008"/><text x="98.3899%" y="1071.50"></text></g><g><title>bytes::bytes::promotable_even_drop (4,008,016 samples, 0.04%)</title><rect x="98.1593%" y="1061" width="0.0388%" height="15" fill="rgb(208,67,9)" fg:x="10152304528" fg:w="4008016"/><text x="98.4093%" y="1071.50"></text></g><g><title>bytes::bytes::shared_clone (4,008,016 samples, 0.04%)</title><rect x="98.1980%" y="1061" width="0.0388%" height="15" fill="rgb(219,133,21)" fg:x="10156312544" fg:w="4008016"/><text x="98.4480%" y="1071.50"></text></g><g><title>[libc.so.6] (38,076,152 samples, 0.37%)</title><rect x="98.3530%" y="1029" width="0.3681%" height="15" fill="rgb(246,46,29)" fg:x="10172344608" fg:w="38076152"/><text x="98.6030%" y="1039.50"></text></g><g><title>[libc.so.6] (4,008,016 samples, 0.04%)</title><rect x="98.6824%" y="1013" width="0.0388%" height="15" fill="rgb(246,185,52)" fg:x="10206412744" fg:w="4008016"/><text x="98.9324%" y="1023.50"></text></g><g><title>bytes::bytes::shared_drop (76,152,304 samples, 0.74%)</title><rect x="98.2368%" y="1061" width="0.7363%" height="15" fill="rgb(252,136,11)" fg:x="10160320560" fg:w="76152304"/><text x="98.4868%" y="1071.50"></text></g><g><title>[libc.so.6] (66,132,264 samples, 0.64%)</title><rect x="98.3337%" y="1045" width="0.6394%" height="15" fill="rgb(219,138,53)" fg:x="10170340600" fg:w="66132264"/><text x="98.5837%" y="1055.50"></text></g><g><title>__madvise (26,052,104 samples, 0.25%)</title><rect x="98.7212%" y="1029" width="0.2519%" height="15" fill="rgb(211,51,23)" fg:x="10210420760" fg:w="26052104"/><text x="98.9712%" y="1039.50"></text></g><g><title>[unknown] (26,052,104 samples, 0.25%)</title><rect x="98.7212%" y="1013" width="0.2519%" height="15" fill="rgb(247,221,28)" fg:x="10210420760" fg:w="26052104"/><text x="98.9712%" y="1023.50"></text></g><g><title>[unknown] (26,052,104 samples, 0.25%)</title><rect x="98.7212%" y="997" width="0.2519%" height="15" fill="rgb(251,222,45)" fg:x="10210420760" fg:w="26052104"/><text x="98.9712%" y="1007.50"></text></g><g><title>[unknown] (26,052,104 samples, 0.25%)</title><rect x="98.7212%" y="981" width="0.2519%" height="15" fill="rgb(217,162,53)" fg:x="10210420760" fg:w="26052104"/><text x="98.9712%" y="991.50"></text></g><g><title>[unknown] (26,052,104 samples, 0.25%)</title><rect x="98.7212%" y="965" width="0.2519%" height="15" fill="rgb(229,93,14)" fg:x="10210420760" fg:w="26052104"/><text x="98.9712%" y="975.50"></text></g><g><title>[unknown] (26,052,104 samples, 0.25%)</title><rect x="98.7212%" y="949" width="0.2519%" height="15" fill="rgb(209,67,49)" fg:x="10210420760" fg:w="26052104"/><text x="98.9712%" y="959.50"></text></g><g><title>[unknown] (26,052,104 samples, 0.25%)</title><rect x="98.7212%" y="933" width="0.2519%" height="15" fill="rgb(213,87,29)" fg:x="10210420760" fg:w="26052104"/><text x="98.9712%" y="943.50"></text></g><g><title>[unknown] (26,052,104 samples, 0.25%)</title><rect x="98.7212%" y="917" width="0.2519%" height="15" fill="rgb(205,151,52)" fg:x="10210420760" fg:w="26052104"/><text x="98.9712%" y="927.50"></text></g><g><title>[unknown] (24,048,096 samples, 0.23%)</title><rect x="98.7406%" y="901" width="0.2325%" height="15" fill="rgb(253,215,39)" fg:x="10212424768" fg:w="24048096"/><text x="98.9906%" y="911.50"></text></g><g><title>[unknown] (18,036,072 samples, 0.17%)</title><rect x="98.7987%" y="885" width="0.1744%" height="15" fill="rgb(221,220,41)" fg:x="10218436792" fg:w="18036072"/><text x="99.0487%" y="895.50"></text></g><g><title>[unknown] (18,036,072 samples, 0.17%)</title><rect x="98.7987%" y="869" width="0.1744%" height="15" fill="rgb(218,133,21)" fg:x="10218436792" fg:w="18036072"/><text x="99.0487%" y="879.50"></text></g><g><title>[unknown] (16,032,064 samples, 0.16%)</title><rect x="98.8181%" y="853" width="0.1550%" height="15" fill="rgb(221,193,43)" fg:x="10220440800" fg:w="16032064"/><text x="99.0681%" y="863.50"></text></g><g><title>[unknown] (16,032,064 samples, 0.16%)</title><rect x="98.8181%" y="837" width="0.1550%" height="15" fill="rgb(240,128,52)" fg:x="10220440800" fg:w="16032064"/><text x="99.0681%" y="847.50"></text></g><g><title>[unknown] (16,032,064 samples, 0.16%)</title><rect x="98.8181%" y="821" width="0.1550%" height="15" fill="rgb(253,114,12)" fg:x="10220440800" fg:w="16032064"/><text x="99.0681%" y="831.50"></text></g><g><title>[unknown] (12,024,048 samples, 0.12%)</title><rect x="98.8568%" y="805" width="0.1163%" height="15" fill="rgb(215,223,47)" fg:x="10224448816" fg:w="12024048"/><text x="99.1068%" y="815.50"></text></g><g><title>[unknown] (2,004,008 samples, 0.02%)</title><rect x="98.9537%" y="789" width="0.0194%" height="15" fill="rgb(248,225,23)" fg:x="10234468856" fg:w="2004008"/><text x="99.2037%" y="799.50"></text></g><g><title>[unknown] (2,004,008 samples, 0.02%)</title><rect x="98.9537%" y="773" width="0.0194%" height="15" fill="rgb(250,108,0)" fg:x="10234468856" fg:w="2004008"/><text x="99.2037%" y="783.50"></text></g><g><title>[unknown] (2,004,008 samples, 0.02%)</title><rect x="98.9537%" y="757" width="0.0194%" height="15" fill="rgb(228,208,7)" fg:x="10234468856" fg:w="2004008"/><text x="99.2037%" y="767.50"></text></g><g><title>cfree (8,016,032 samples, 0.08%)</title><rect x="98.9731%" y="1061" width="0.0775%" height="15" fill="rgb(244,45,10)" fg:x="10236472864" fg:w="8016032"/><text x="99.2231%" y="1071.50"></text></g><g><title>core::ptr::drop_glue::&lt;&lt;relayd::carrier::Conn&gt;::pump::{closure#0}&gt; (2,004,008 samples, 0.02%)</title><rect x="99.0506%" y="1061" width="0.0194%" height="15" fill="rgb(207,125,25)" fg:x="10244488896" fg:w="2004008"/><text x="99.3006%" y="1071.50"></text></g><g><title>malloc (10,020,040 samples, 0.10%)</title><rect x="99.0699%" y="1061" width="0.0969%" height="15" fill="rgb(210,195,18)" fg:x="10246492904" fg:w="10020040"/><text x="99.3199%" y="1071.50"></text></g><g><title>relayd::codec::decode_message (2,004,008 samples, 0.02%)</title><rect x="99.1668%" y="1061" width="0.0194%" height="15" fill="rgb(249,80,12)" fg:x="10256512944" fg:w="2004008"/><text x="99.4168%" y="1071.50"></text></g><g><title>[libc.so.6] (6,012,024 samples, 0.06%)</title><rect x="99.4962%" y="1013" width="0.0581%" height="15" fill="rgb(221,65,9)" fg:x="10290581080" fg:w="6012024"/><text x="99.7462%" y="1023.50"></text></g><g><title>[libc.so.6] (32,064,128 samples, 0.31%)</title><rect x="99.3412%" y="1029" width="0.3100%" height="15" fill="rgb(235,49,36)" fg:x="10274549016" fg:w="32064128"/><text x="99.5912%" y="1039.50"></text></g><g><title>[unknown] (10,020,040 samples, 0.10%)</title><rect x="99.5543%" y="1013" width="0.0969%" height="15" fill="rgb(225,32,20)" fg:x="10296593104" fg:w="10020040"/><text x="99.8043%" y="1023.50"></text></g><g><title>[unknown] (10,020,040 samples, 0.10%)</title><rect x="99.5543%" y="997" width="0.0969%" height="15" fill="rgb(215,141,46)" fg:x="10296593104" fg:w="10020040"/><text x="99.8043%" y="1007.50"></text></g><g><title>[unknown] (10,020,040 samples, 0.10%)</title><rect x="99.5543%" y="981" width="0.0969%" height="15" fill="rgb(250,160,47)" fg:x="10296593104" fg:w="10020040"/><text x="99.8043%" y="991.50"></text></g><g><title>[unknown] (4,008,016 samples, 0.04%)</title><rect x="99.6125%" y="965" width="0.0388%" height="15" fill="rgb(216,222,40)" fg:x="10302605128" fg:w="4008016"/><text x="99.8625%" y="975.50"></text></g><g><title>[unknown] (4,008,016 samples, 0.04%)</title><rect x="99.6125%" y="949" width="0.0388%" height="15" fill="rgb(234,217,39)" fg:x="10302605128" fg:w="4008016"/><text x="99.8625%" y="959.50"></text></g><g><title>[unknown] (4,008,016 samples, 0.04%)</title><rect x="99.6125%" y="933" width="0.0388%" height="15" fill="rgb(207,178,40)" fg:x="10302605128" fg:w="4008016"/><text x="99.8625%" y="943.50"></text></g><g><title>[unknown] (4,008,016 samples, 0.04%)</title><rect x="99.6125%" y="917" width="0.0388%" height="15" fill="rgb(221,136,13)" fg:x="10302605128" fg:w="4008016"/><text x="99.8625%" y="927.50"></text></g><g><title>[unknown] (4,008,016 samples, 0.04%)</title><rect x="99.6125%" y="901" width="0.0388%" height="15" fill="rgb(249,199,10)" fg:x="10302605128" fg:w="4008016"/><text x="99.8625%" y="911.50"></text></g><g><title>[unknown] (2,004,008 samples, 0.02%)</title><rect x="99.6319%" y="885" width="0.0194%" height="15" fill="rgb(249,222,13)" fg:x="10304609136" fg:w="2004008"/><text x="99.8819%" y="895.50"></text></g><g><title>[unknown] (2,004,008 samples, 0.02%)</title><rect x="99.6319%" y="869" width="0.0194%" height="15" fill="rgb(244,185,38)" fg:x="10304609136" fg:w="2004008"/><text x="99.8819%" y="879.50"></text></g><g><title>[unknown] (2,004,008 samples, 0.02%)</title><rect x="99.6319%" y="853" width="0.0194%" height="15" fill="rgb(236,202,9)" fg:x="10304609136" fg:w="2004008"/><text x="99.8819%" y="863.50"></text></g><g><title>[unknown] (2,004,008 samples, 0.02%)</title><rect x="99.6319%" y="837" width="0.0194%" height="15" fill="rgb(250,229,37)" fg:x="10304609136" fg:w="2004008"/><text x="99.8819%" y="847.50"></text></g><g><title>[unknown] (2,004,008 samples, 0.02%)</title><rect x="99.6319%" y="821" width="0.0194%" height="15" fill="rgb(206,174,23)" fg:x="10304609136" fg:w="2004008"/><text x="99.8819%" y="831.50"></text></g><g><title>[unknown] (2,004,008 samples, 0.02%)</title><rect x="99.6319%" y="805" width="0.0194%" height="15" fill="rgb(211,33,43)" fg:x="10304609136" fg:w="2004008"/><text x="99.8819%" y="815.50"></text></g><g><title>relayd::forward::run::{closure#0} (50,100,200 samples, 0.48%)</title><rect x="99.1862%" y="1061" width="0.4844%" height="15" fill="rgb(245,58,50)" fg:x="10258516952" fg:w="50100200"/><text x="99.4362%" y="1071.50"></text></g><g><title>[libc.so.6] (34,068,136 samples, 0.33%)</title><rect x="99.3412%" y="1045" width="0.3294%" height="15" fill="rgb(244,68,36)" fg:x="10274549016" fg:w="34068136"/><text x="99.5912%" y="1055.50"></text></g><g><title>__mprotect (2,004,008 samples, 0.02%)</title><rect x="99.6512%" y="1029" width="0.0194%" height="15" fill="rgb(232,229,15)" fg:x="10306613144" fg:w="2004008"/><text x="99.9012%" y="1039.50"></text></g><g><title>[unknown] (2,004,008 samples, 0.02%)</title><rect x="99.6512%" y="1013" width="0.0194%" height="15" fill="rgb(254,30,23)" fg:x="10306613144" fg:w="2004008"/><text x="99.9012%" y="1023.50"></text></g><g><title>[unknown] (2,004,008 samples, 0.02%)</title><rect x="99.6512%" y="997" width="0.0194%" height="15" fill="rgb(235,160,14)" fg:x="10306613144" fg:w="2004008"/><text x="99.9012%" y="1007.50"></text></g><g><title>[unknown] (2,004,008 samples, 0.02%)</title><rect x="99.6512%" y="981" width="0.0194%" height="15" fill="rgb(212,155,44)" fg:x="10306613144" fg:w="2004008"/><text x="99.9012%" y="991.50"></text></g><g><title>[unknown] (2,004,008 samples, 0.02%)</title><rect x="99.6512%" y="965" width="0.0194%" height="15" fill="rgb(226,2,50)" fg:x="10306613144" fg:w="2004008"/><text x="99.9012%" y="975.50"></text></g><g><title>[unknown] (2,004,008 samples, 0.02%)</title><rect x="99.6512%" y="949" width="0.0194%" height="15" fill="rgb(234,177,6)" fg:x="10306613144" fg:w="2004008"/><text x="99.9012%" y="959.50"></text></g><g><title>[unknown] (2,004,008 samples, 0.02%)</title><rect x="99.6512%" y="933" width="0.0194%" height="15" fill="rgb(217,24,9)" fg:x="10306613144" fg:w="2004008"/><text x="99.9012%" y="943.50"></text></g><g><title>[unknown] (2,004,008 samples, 0.02%)</title><rect x="99.6512%" y="917" width="0.0194%" height="15" fill="rgb(220,13,46)" fg:x="10306613144" fg:w="2004008"/><text x="99.9012%" y="927.50"></text></g><g><title>relayd::server::serve_ws::{closure#0}::{closure#0} (6,012,024 samples, 0.06%)</title><rect x="99.6706%" y="1061" width="0.0581%" height="15" fill="rgb(239,221,27)" fg:x="10308617152" fg:w="6012024"/><text x="99.9206%" y="1071.50"></text></g><g><title>relayd::server::run_carrier::{closure#0} (2,004,008 samples, 0.02%)</title><rect x="99.7094%" y="1045" width="0.0194%" height="15" fill="rgb(222,198,25)" fg:x="10312625168" fg:w="2004008"/><text x="99.9594%" y="1055.50"></text></g><g><title>tokio::runtime::task::raw::poll::&lt;relayd::server::serve_ws::{closure#0}::{closure#0}, alloc::sync::Arc&lt;tokio::runtime::scheduler::multi_thread::handle::Handle&gt;&gt; (6,012,024 samples, 0.06%)</title><rect x="99.7287%" y="1061" width="0.0581%" height="15" fill="rgb(211,99,13)" fg:x="10314629176" fg:w="6012024"/><text x="99.9787%" y="1071.50"></text></g><g><title>tokio::runtime::task::raw::poll::&lt;tokio::runtime::blocking::task::BlockingTask&lt;&lt;tokio::runtime::scheduler::multi_thread::worker::Launch&gt;::launch::{closure#0}&gt;, tokio::runtime::blocking::schedule::BlockingSchedule&gt; (4,008,016 samples, 0.04%)</title><rect x="99.7869%" y="1061" width="0.0388%" height="15" fill="rgb(232,111,31)" fg:x="10320641200" fg:w="4008016"/><text x="100.0369%" y="1071.50"></text></g><g><title>tokio::runtime::task::raw::schedule::&lt;alloc::sync::Arc&lt;tokio::runtime::scheduler::multi_thread::handle::Handle&gt;&gt; (4,008,016 samples, 0.04%)</title><rect x="99.8256%" y="1061" width="0.0388%" height="15" fill="rgb(245,82,37)" fg:x="10324649216" fg:w="4008016"/><text x="100.0756%" y="1071.50"></text></g><g><title>tokio::runtime::task::waker::drop_waker (2,004,008 samples, 0.02%)</title><rect x="99.8644%" y="1061" width="0.0194%" height="15" fill="rgb(227,149,46)" fg:x="10328657232" fg:w="2004008"/><text x="100.1144%" y="1071.50"></text></g><g><title>tokio::runtime::task::waker::wake_by_val (2,004,008 samples, 0.02%)</title><rect x="99.8837%" y="1061" width="0.0194%" height="15" fill="rgb(218,36,50)" fg:x="10330661240" fg:w="2004008"/><text x="100.1337%" y="1071.50"></text></g><g><title>wtp::frame::parse_frame (2,004,008 samples, 0.02%)</title><rect x="99.9031%" y="1061" width="0.0194%" height="15" fill="rgb(226,80,48)" fg:x="10332665248" fg:w="2004008"/><text x="100.1531%" y="1071.50"></text></g><g><title>all (10,342,685,288 samples, 100%)</title><rect x="0.0000%" y="1093" width="100.0000%" height="15" fill="rgb(238,224,15)" fg:x="0" fg:w="10342685288"/><text x="0.2500%" y="1103.50"></text></g><g><title>tokio-rt-worker (10,342,685,288 samples, 100.00%)</title><rect x="0.0000%" y="1077" width="100.0000%" height="15" fill="rgb(241,136,10)" fg:x="0" fg:w="10342685288"/><text x="0.2500%" y="1087.50">tokio-rt-worker</text></g><g><title>wtp::frame::put_frame (8,016,032 samples, 0.08%)</title><rect x="99.9225%" y="1061" width="0.0775%" height="15" fill="rgb(208,32,45)" fg:x="10334669256" fg:w="8016032"/><text x="100.1725%" y="1071.50"></text></g></svg></svg>

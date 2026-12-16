@@ -1,0 +1,114 @@
+name: profile
+
+# What one user costs: accepted connections, bytes, idle sessions and tails, per
+# carrier. Manual on purpose, like wayfarer's bench workflow — the shared runners
+# are virtualised, so every number is a distribution and this must never become a
+# required check. What it does gate is correctness under the same workload: every
+# byte of every transfer is checked, and a run that stalls or fails a measurement
+# fails the job.
+#
+#   gh workflow run profile.yml
+#   gh workflow run profile.yml -f flamegraphs=true
+#
+# `reports/WAYF-60.md` in the tree is the report these numbers produced, and it
+# names the host each table came from.
+
+on:
+  workflow_dispatch:
+    inputs:
+      flamegraphs:
+        description: "Also record flamegraphs and hardware counters"
+        type: boolean
+        default: true
+  push:
+    tags:
+      - "profile-*"
+
+concurrency:
+  group: profile-${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  NODE_VERSION: "22"
+
+jobs:
+  profile:
+    name: what one user costs, not one stream
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Build the relay and the load generator
+        run: |
+          cargo build --release
+          cargo build --release --manifest-path bench/profile/Cargo.toml
+      - name: perf, best effort
+        run: |
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq linux-tools-common linux-tools-generic "linux-tools-$(uname -r)" || true
+          perf --version || true
+          sudo sysctl -w kernel.perf_event_paranoid=1 || true
+      - name: The per-user suite, WebSocket and WebTransport
+        run: |
+          set -o pipefail
+          node bench/profile/run.mjs --suite=full --pin 2>&1 | tee profile.txt
+      - name: Where the WebTransport carrier stops — a boundary, not a guess
+        if: always()
+        run: |
+          : > wt-bracket.txt
+          for shape in "1 1 67108864" "1 4 16777216" "1 4 67108864" "4 4 16777216"; do
+            set -- $shape
+            echo "# sessions=$1 streams=$2 bytes=$3" | tee -a wt-bracket.txt
+            timeout 90 node bench/profile/run.mjs --only=bulk --carrier=wt \
+              --sessions=$1 --streams=$2 --bytes=$3 --pin 2>&1 | tee -a wt-bracket.txt || \
+              echo "TIMEOUT or failure: sessions=$1 streams=$2 bytes=$3" | tee -a wt-bracket.txt
+          done
+      - name: Counters and stack samples, WebSocket steady state
+        if: always()
+        run: |
+          set -o pipefail
+          node bench/profile/run.mjs --only=bulk --carrier=ws --attach=reports/profile/ws 2>&1 | tee attach-ws.txt
+      - name: Counters and stack samples, WebTransport steady state
+        if: always()
+        run: |
+          set -o pipefail
+          node bench/profile/run.mjs --only=bulk --carrier=wt --attach=reports/profile/wt 2>&1 | tee attach-wt.txt
+      - name: Allocations per frame, WebSocket steady state
+        if: always()
+        run: |
+          set -o pipefail
+          cargo build --release --features alloc-stats --target-dir target/alloc
+          node bench/profile/run.mjs --only=bulk --carrier=ws --alloc \
+            --relay=target/alloc/release/posthouse 2>&1 | tee alloc-ws.txt
+      - name: Flamegraphs
+        if: always()
+        run: |
+          cargo install inferno --locked || true
+          for tag in ws wt; do
+            data="reports/profile/$tag/flame-$tag.data"
+            [ -s "$data" ] || { echo "no $data"; continue; }
+            perf script -i "$data" --no-inline > "reports/profile/$tag/flame-$tag.script" 2>/dev/null || \
+              perf script -i "$data" > "reports/profile/$tag/flame-$tag.script"
+            inferno-collapse-perf < "reports/profile/$tag/flame-$tag.script" > "reports/profile/$tag/flame-$tag.collapsed"
+            inferno-flamegraph --title "posthouse $tag steady state" \
+              "reports/profile/$tag/flame-$tag.collapsed" > "reports/profile/flame-$tag.svg"
+          done
+          cp -f reports/profile/flame-*.svg . 2>/dev/null || true
+          ls -l reports/profile || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: profile
+          path: |
+            profile.txt
+            wt-bracket.txt
+            attach-*.txt
+            alloc-*.txt
+            flame-*.svg
+            reports/profile/
+          retention-days: 90
