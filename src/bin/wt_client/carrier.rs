@@ -11,6 +11,11 @@ use posthouse::carrier::link::whole_frames;
 
 use super::proto::{Channel, Outgoing};
 
+/// How long the control stream gets to carry its last frame before the
+/// connection closes. It is the bound on the whole teardown, so a relay that
+/// has vanished costs this and not the negotiated idle timeout.
+const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_millis(150);
+
 /// Every stream's frames, tagged with where they came from.
 pub enum Inbound {
     Control(Vec<u8>),
@@ -148,7 +153,14 @@ impl Carrier {
     }
 
     pub async fn close(mut self) {
-        let _ = self.control.finish().await;
+        // A client that waits for the relay's `FIN` acknowledgement without a
+        // bound can never reach `connection.close()` when the relay has already
+        // gone: it would sit here until QUIC's idle timeout and then drop the
+        // socket without ever sending `CONNECTION_CLOSE`, so every measurement
+        // of the relay's close path was really a measurement of its timeout
+        // path. The grace bounds it the same way the relay bounds the mirror of
+        // this wait (draft 01 §12 has no requirement to wait at all).
+        let _ = tokio::time::timeout(CLOSE_GRACE, self.control.finish()).await;
         self.connection.close(VarInt::from_u32(0), b"");
     }
 }

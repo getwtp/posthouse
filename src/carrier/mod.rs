@@ -595,6 +595,10 @@ impl Conn {
         if let Some(session) = self.session.take() {
             self.sessions.detach(&session, self.id);
         }
+        // The session has taken whatever it keeps; a replay ledger still here is
+        // this carrier's alone and is about 37% of what it holds. Dropping it
+        // before the transport teardown means a slow transport cannot pin it.
+        self.ledgers = Ledgers::default();
         self.link.close().await;
         // §7.5: the session waits for this before it retransmits anywhere else,
         // so it has to be answered after the transport is really shut.

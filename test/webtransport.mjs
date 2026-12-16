@@ -89,6 +89,38 @@ function wtClient(relay, args, { url, timeout = 120_000 } = {}) {
   return finished;
 }
 
+/// The same client, left running: the caller decides when it stops being a
+/// well-behaved peer. A killed process closes its socket without a QUIC
+/// `CONNECTION_CLOSE`, which is exactly the vanished peer wayfarer#92 measured.
+function wtClientHandle(relay, args, { url } = {}) {
+  const child = spawn(
+    BIN("posthouse-wt-client"),
+    [`--url=${url ?? `https://127.0.0.1:${relay.wtPort}`}`, `--cert-hash=${relay.digest}`, ...args],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+  let out = "";
+  let err = "";
+  child.stdout.on("data", (chunk) => (out += chunk.toString()));
+  child.stderr.on("data", (chunk) => (err += chunk.toString()));
+  const done = new Promise((resolve) => child.on("exit", (code) => resolve({ code, out, err })));
+  return { child, done, output: () => `${out}${err}` };
+}
+
+/// Polls the address until a client is accepted again: the relay releases a
+/// carrier asynchronously, so a single attempt right after a close is a race
+/// and not a bound. Returns the elapsed milliseconds, or `null` if the budget
+/// ran out — which is what a carrier held for the idle timeout looks like.
+async function acceptedWithin(relay, base, budgetMs) {
+  const started = Date.now();
+  while (Date.now() - started < budgetMs) {
+    const run = await wtClient(relay, [...base, "--bytes=4096", "--streams=1"], {
+      timeout: 8000,
+    });
+    if (run.code === 0) return Date.now() - started;
+  }
+  return null;
+}
+
 async function echoOrigin() {
   const server = net.createServer((socket) => {
     socket.on("error", () => {});
@@ -360,6 +392,92 @@ try {
     } finally {
       quiet.child.kill();
       slow.server.close();
+    }
+  }
+  // ---- 7. a vanished peer's carrier is released inside the close bound ----
+  //
+  // The per-address permit belongs to the carrier, not the session, so one
+  // address and a cap of one makes the carrier's lifetime observable from
+  // outside: while it is resident the address is refused. A peer that kills its
+  // process never acknowledges the control stream's `FIN`, and the relay used to
+  // wait for that acknowledgement until QUIC gave up at the negotiated idle
+  // timeout — 30 s against the shipped client's default — holding the carrier,
+  // its streams and its buffers with it.
+  {
+    const tight = await rustRelay(["--allow-private", "--ports=any", "--max-conn-per-ip=1"]);
+    try {
+      const vanished = wtClientHandle(tight, [...base, "--bytes=262144", "--streams=2"]);
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      vanished.child.kill();
+      const released = await acceptedWithin(tight, base, 6000);
+      assert.ok(released !== null, "the address was never released after the peer vanished");
+      assert.ok(
+        released < 2000,
+        `a vanished peer held its carrier for ${released} ms, which is the idle timeout and not the bound`,
+      );
+      ok(
+        "a vanished peer's carrier is released inside the close bound",
+        `${released} ms for the address to be accepted again, at a cap of one`,
+      );
+    } finally {
+      tight.child.kill();
+    }
+  }
+
+  // ---- 8. a clean close pays nothing for the bound ----
+  //
+  // The other half of the same wait: the shipped client's own `close()` blocked
+  // on the same `FIN` acknowledgement, so it could never send
+  // `CONNECTION_CLOSE` and every measurement of this path was the timeout path.
+  // A run must finish promptly, and the carrier must really be gone when it
+  // does — again read off the address cap.
+  {
+    const tight = await rustRelay(["--allow-private", "--ports=any", "--max-conn-per-ip=1"]);
+    try {
+      const started = Date.now();
+      const run = await wtClient(tight, [...base, "--bytes=65536", "--streams=1"]);
+      assert.equal(run.code, 0, `clean-close run failed: ${run.out}${run.err}`);
+      const clean = Date.now() - started;
+      assert.ok(clean < 3000, `a clean close took ${clean} ms, which is not the bound`);
+      // The carrier must really be gone once the client has closed: with a cap
+      // of one, its address is the observation, polled because the release is
+      // asynchronous and a single attempt would be a race.
+      const released = await acceptedWithin(tight, base, 6000);
+      assert.ok(
+        released !== null,
+        "the cleanly closed carrier still held the address, which is the idle timeout",
+      );
+      ok(
+        "a client that closes cleanly is not delayed by the bound",
+        `${clean} ms run, the next carrier accepted after ${released} ms`,
+      );
+    } finally {
+      tight.child.kill();
+    }
+  }
+
+  // ---- 9. churn past the default per-address cap ----
+  //
+  // The operational symptom of the defect, and the number a reader cares about:
+  // at the default `max_connections_per_ip` of 32, a churn loop was refused on
+  // its 33rd round because 32 dead-but-resident carriers had taken every
+  // permit. No flag here — default policy is the point.
+  {
+    const churn = await rustRelay(["--allow-private", "--ports=any"]);
+    try {
+      const rounds = 36;
+      for (let round = 1; round <= rounds; round++) {
+        const run = await wtClient(churn, [...base, "--bytes=32768", "--streams=32"], {
+          timeout: 30_000,
+        });
+        assert.equal(run.code, 0, `round ${round} was refused: ${run.out}${run.err}`);
+      }
+      ok(
+        `${rounds} churn rounds past the default per-address cap of 32`,
+        `${rounds} x 32 streams x 32 KiB, default policy`,
+      );
+    } finally {
+      churn.child.kill();
     }
   }
 } finally {

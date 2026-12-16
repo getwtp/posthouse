@@ -162,6 +162,7 @@ Every queue is a fixed cap; nothing grows per frame or per stream.
 | Data queued per WebTransport stream | 4 × 16 KiB frames (`STREAM_QUEUE`) | One stream's writer queue. A client that stops reading one stream fills it and the scheduler moves on; its WTP window (256 KiB) bounds the rest. |
 | Stream control frames per WebTransport stream | unbounded, one per `WINDOW`/`FIN`/`RESET` | A `WINDOW` is issued at most once per half-window of arrivals and its queue drains with the writer, so this holds a handful of small frames. It is separate from the data queue on purpose: a grant must never be dropped. |
 | Parked WebTransport streams per carrier | 256 (`max_streams`), a stream waiting for its `CONNECT` counts | A client that opens streams it never uses cannot cost more than this. |
+| A closed WebTransport carrier | 2 × `CLOSE_GRACE` = 300 ms, then the `Conn` and everything it holds are dropped | The control stream's `FIN` is bounded rather than awaited: see below. |
 
 Worst case per session with defaults: 256 streams × (256 KiB inbound + 64 KiB read
 + 64 KiB frame in hand) ≈ 96 MiB, plus 4 carriers × (8 MiB queued + 4 MiB pooled
@@ -170,6 +171,27 @@ That is the ceiling; the soak measured 15.6 MiB on the Windows device below and
 13.6 MiB on the CI bench host, because a transfer that is flowing never has
 every queue full at once. The Node reference's own process peaked at 114.0 MiB
 on the same CI run.
+
+### Retention after a carrier closes is per carrier, not per session
+
+The numbers above bound what a *live* carrier holds. What a closed one holds was
+not bounded by any of them: a carrier is released only when its `Conn` drops, and
+that happens after the transport closes, so the replay ledgers, the frame pool,
+the per-stream readers and the QUIC connection stayed resident inside the
+carrier's own teardown. This was measured in [wayfarer#92](https://github.com/getwtp/wayfarer/issues/92)
+and the figure to expect was the negotiated **idle timeout** — 30 s against a
+client that sets none, 120 s against one that advertises the relay's own value —
+because the teardown waited for the peer to acknowledge the control stream's
+`FIN`, and a peer that had vanished never would. The per-address carrier permit
+was held for the same window, so at the default `max_connections_per_ip = 32` a
+churn loop was refused on its 33rd round.
+
+The teardown is now bounded: the `FIN` gets `CLOSE_GRACE` (150 ms) and the drain
+behind it gets the same, so a closed carrier is gone within 300 ms whatever the
+peer does, and a peer that *does* acknowledge still pays only what it always did.
+The WebSocket carrier needs none of this — its close is a socket write and it
+resolves on EOF or RST. Reachable memory therefore scales with live carriers and
+with `max_connections_per_ip`, not with `idle_timeout`.
 
 ## Carrier defaults (A6, frozen 2026-12-16)
 
