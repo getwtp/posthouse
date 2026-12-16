@@ -105,6 +105,10 @@ pub struct Conn {
     resume_seen: bool,
     /// The per-stream offsets and replay buffers this carrier serves.
     ledgers: Ledgers,
+    /// Frames this carrier has put on the wire, in either direction. §12 makes
+    /// the connection idle timeout "no frames at all", so this is what keeps a
+    /// carrier that is sending but not receiving from being reaped as idle.
+    written: u64,
 }
 
 impl Conn {
@@ -160,6 +164,7 @@ impl Conn {
             stream_resume: false,
             resume_seen: false,
             ledgers: Ledgers::default(),
+            written: 0,
         }
     }
 
@@ -173,7 +178,17 @@ impl Conn {
 
         let idle = tokio::time::sleep(self.cfg.idle_timeout);
         tokio::pin!(idle);
+        // §12: the connection is idle when there are no frames *at all*, so a
+        // frame this carrier wrote is activity exactly as an inbound one is. A
+        // carrier that is draining a slow origin into a peer with nothing left
+        // to say is busy, and must not be closed under it.
+        let mut written = self.written;
         loop {
+            if self.written != written {
+                written = self.written;
+                idle.as_mut()
+                    .reset(tokio::time::Instant::now() + self.cfg.idle_timeout);
+            }
             tokio::select! {
                 biased;
                 // §7.5: a fenced carrier stops before it writes anything else, and
@@ -435,8 +450,10 @@ impl Conn {
                 if let Ok(frame) = codec::datagram(id, &bytes) {
                     // §11.1: a datagram the peer cannot take is dropped by the
                     // sender, never split.
-                    if bytes.len() <= self.send_datagram_max(id, bytes.len()) {
-                        self.link.write_datagram(Bytes::from(frame));
+                    if bytes.len() <= self.send_datagram_max(id, bytes.len())
+                        && self.link.write_datagram(Bytes::from(frame))
+                    {
+                        self.written += 1;
                     }
                 }
             }
@@ -493,6 +510,7 @@ impl Conn {
                     if !self.link.write_data(id, Bytes::from_owner(frame)).await {
                         return false;
                     }
+                    self.written += 1;
                     if let Some(session) = &self.session {
                         session.add_bytes_out(len as u64);
                     }
@@ -533,14 +551,22 @@ impl Conn {
 
     /// §2.1 and §8.3: a stream-0 frame goes on the carrier's control channel.
     pub async fn write(&mut self, frame: Vec<u8>) -> bool {
-        self.link.write_control(Bytes::from(frame)).await && self.link.flush().await
+        let ok = self.link.write_control(Bytes::from(frame)).await && self.link.flush().await;
+        if ok {
+            self.written += 1;
+        }
+        ok
     }
 
     /// §8.3: a stream-scoped frame goes on that stream's own channel, which is
     /// the same WebSocket for a `ws` carrier and the stream's own WebTransport
     /// stream for a `webtransport` one.
     pub async fn write_ctl(&mut self, id: u32, bytes: Bytes) -> bool {
-        self.link.write_ctl(id, bytes).await && self.link.flush().await
+        let ok = self.link.write_ctl(id, bytes).await && self.link.flush().await;
+        if ok {
+            self.written += 1;
+        }
+        ok
     }
 
     /// A client-opened WebTransport stream: adopt it when it is one of this

@@ -146,7 +146,7 @@ async function run(relay, origin, stall) {
   try {
     const result = await wtClient(relay, origin, link.port, stall ? [`--stall=${STREAMS}`] : []);
     if (result.code !== 0) throw new Error(`wt-client failed: ${result.out}${result.err}`);
-    const ms = Number(result.out.match(/ms=(\d+)/)?.[1] ?? 0);
+    const ms = Number(result.out.match(/ ms=(\d+)/)?.[1] ?? 0);
     const streamed = perStream(result.out);
     const moving = [...streamed].filter(([id]) => id !== STREAMS);
     if (moving.length !== STREAMS - 1) {

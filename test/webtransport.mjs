@@ -102,6 +102,36 @@ async function echoOrigin() {
   return { server, port: server.address().port };
 }
 
+/// Echoes what it is given, but reads it a chunk at a time with a pause between
+/// them, so the relay's outbound side trickles while the client has nothing left
+/// to say. `allowHalfOpen` keeps the echo owed after the client's `FIN`.
+async function slowEchoOrigin({ chunk = 8192, gapMs = 100 } = {}) {
+  const server = net.createServer({ allowHalfOpen: true }, (socket) => {
+    socket.on("error", () => {});
+    const queue = [];
+    let pumping = false;
+    const pump = async () => {
+      if (pumping) return;
+      pumping = true;
+      while (queue.length > 0) {
+        const piece = queue.shift();
+        if (!socket.destroyed) socket.write(piece);
+        await new Promise((r) => setTimeout(r, gapMs));
+      }
+      pumping = false;
+    };
+    socket.on("data", (data) => {
+      for (let at = 0; at < data.length; at += chunk) {
+        queue.push(data.subarray(at, Math.min(at + chunk, data.length)));
+      }
+      pump();
+    });
+    socket.on("end", () => {});
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  return { server, port: server.address().port };
+}
+
 /// `per-stream=1:1048576/1048576,2:…` as `{ 1: { received, sent } }`.
 function perStream(out) {
   const field = out.match(/per-stream=([^\s]*)/)?.[1] ?? "";
@@ -255,9 +285,14 @@ try {
   }
 
   // ---- 5. one stalled stream leaves its neighbours unaffected under loss ----
+  //
+  // Sixteen streams of 1 MiB is 16 MiB through an 8 MiB session window, so the
+  // session ledger has to be replenished twice over for the run to finish. The
+  // shape this replaced was 8 × 1 MiB — exactly one window — which a carrier that
+  // never returned session credit would still pass.
   {
     const link = await lossyLink({ target: { host: "127.0.0.1", port: relay.wtPort }, drop: 0.05 });
-    const streams = 8;
+    const streams = 16;
     const bytes = 1048576;
     try {
       const run = await wtClient(
@@ -282,7 +317,7 @@ try {
         }
         assert.equal(received, bytes, `stream ${id} completed beside the stalled one`);
       }
-      const ms = Number(run.out.match(/ms=(\d+)/)?.[1] ?? 0);
+      const ms = Number(run.out.match(/ ms=(\d+)/)?.[1] ?? 0);
       const stalled = streamed.get(streams);
       ok(
         `${streams - 1} neighbours finished ${bytes} bytes each beside a stalled stream`,
@@ -290,6 +325,42 @@ try {
       );
     } finally {
       link.close();
+    }
+  }
+
+  // ---- 6. a carrier that is writing is not idle ----
+  //
+  // §12 makes the connection idle timeout "no frames at all", so a carrier that
+  // is draining a slow origin into a peer with nothing left to say is busy. The
+  // relay used to reset that timer on inbound frames only, so this shape — the
+  // client has written everything it may and is waiting, while the relay sends
+  // 8 KiB every 100 ms — was closed as idle under a transfer that was working.
+  {
+    const slow = await slowEchoOrigin({ chunk: 8192, gapMs: 100 });
+    const quiet = await rustRelay(["--allow-private", "--ports=any", "--idle-ms=1000"]);
+    try {
+      const bytes = 262144;
+      const run = await wtClient(
+        quiet,
+        ["--host=127.0.0.1", `--port=${slow.port}`, `--bytes=${bytes}`, "--streams=1"],
+        { timeout: 60_000 },
+      );
+      assert.equal(run.code, 0, `slow-echo run failed: ${run.out}${run.err}`);
+      const streamed = perStream(run.out);
+      const one = streamed.get(1);
+      assert.equal(
+        one?.received,
+        bytes,
+        `a carrier that is writing must not be closed as idle: ${one?.received}/${one?.sent} of ${bytes}`,
+      );
+      const ms = Number(run.out.match(/ ms=(\d+)/)?.[1] ?? 0);
+      ok(
+        "a carrier that is writing but not reading is not closed as idle",
+        `${bytes} bytes over ${ms} ms through a 1000 ms idle timeout`,
+      );
+    } finally {
+      quiet.child.kill();
+      slow.server.close();
     }
   }
 } finally {
