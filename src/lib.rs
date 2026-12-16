@@ -8,8 +8,9 @@
 //! advertised as `priority = 1`. UDP associations and `DATAGRAM` (A3) live in
 //! `udp` and are advertised only on a carrier that really carries them —
 //! `carrier = 4`, `datagram-reliability` and a non-zero `max_datagram` — which
-//! in practice means the WebTransport carrier. Resumption and multipath (A5) are
-//! later milestones and are neither implemented nor advertised here.
+//! in practice means the WebTransport carrier. Session and stream resumption
+//! (`resume`, `replay`, `route`, `retain`) carry a stream across a lost carrier
+//! when both sides advertise it.
 //!
 //! The wire belongs to `wtp`: every frame this crate writes or reads goes through
 //! `wtp::frame` and `wtp::wire`, so the relay cannot drift from the vectors the
@@ -25,7 +26,9 @@ pub mod forward;
 pub mod negotiate;
 pub mod pool;
 pub mod rate;
+pub mod replay;
 pub mod retain;
+pub mod route;
 pub mod sched;
 pub mod server;
 pub mod session;

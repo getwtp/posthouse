@@ -37,9 +37,11 @@ async fn a_token_reattaches_the_same_session_inside_the_grace_window() {
         "a relay that keeps sessions advertises it"
     );
     assert!(
-        !hello.caps.iter().any(|c| c.id == STREAM_RESUME),
-        "stream resumption is not advertised by a session-only build"
+        hello.caps.iter().any(|c| c.id == STREAM_RESUME),
+        "the relay serves the handshake, whatever this client offered"
     );
+    // This client offered no `stream-resume`, so the session never negotiated it:
+    // §7.4 makes a RESUME on it a fault, which the last test in this file pins.
     let token = hello.session.clone();
     assert_eq!(token.len(), 16, "the token is the session field");
 

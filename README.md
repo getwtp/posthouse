@@ -44,9 +44,19 @@ Serves, completely:
 
 Deliberately **not** here, and not advertised in any capability list:
 
-- Stream resumption and multipath (A5). A `RESUME` gets
-  `ERROR`/`PROTOCOL_VIOLATION`, and `stream-resume` is never advertised.
-- Session resumption is the half of A5 that ships here: a `HELLO` response
+- Stream resumption (A5's second half) is here, behind its own capability: on a
+  session where both sides advertise `stream-resume`, a carrier that dies
+  mid-transfer does not take its streams with it. Each stream keeps its received
+  and sent offsets, a bounded replay buffer of the bytes the client has not
+  confirmed, and its `FIN`/`RESET` state; `RESUME` reconciles the two tables
+  before either side retransmits, `RESUMED` names the survivors and their
+  offsets, and a stream absent from it is reset by the client. A carrier still
+  alive when a token is used is fenced: it is closed — never `GOAWAY`, whose
+  implicit reset would kill the streams that just moved — and the resumed
+  streams move only after it has answered. Bytes below the offset the client
+  reports are never re-sent; an offset it cannot have (`> sent`) is
+  `PROTOCOL_VIOLATION` on that stream, and one whose bytes are gone is `INTERNAL`.
+- Session resumption is the other half of A5: a `HELLO` response
   issues a rotating single-use token, `session-resume` is advertised when
   `session_resume` is on (it can be turned off, and then neither the capability
   nor a token is sent), and a session keeps its identity, its quota counters, its
@@ -77,7 +87,11 @@ Deliberately **not** here, and not advertised in any capability list:
 | `src/address.rs` | The egress gate, ported from `relay/src/address.mjs`. |
 | `src/negotiate.rs` | Version selection, caps encoding, caps checks, session caps key. |
 | `src/codec.rs` | Frame builders and message decoding, over `wtp`. |
-| `src/session.rs` | Sessions, the token chain, carrier slots, the stream table. |
+| `src/session.rs` | Sessions, the token chain, carrier slots, the stream table, retained streams. |
+| `src/retain.rs` | The retained-stream table and §8.4's count and byte budgets. |
+| `src/replay.rs` | Per-stream offsets and the bytes a resume may have to send again. |
+| `src/route.rs` | Where a stream's news goes, and where it waits between carriers. |
+| `src/carrier/resume.rs` | The `RESUME`/`RESUMED` handshake and fencing. |
 | `src/udp.rs` | One UDP association: a connected socket, both directions, the idle timeout. |
 | `src/rate.rs` | The datagram token bucket — the only bound on a stream with no window. |
 | `src/carrier/` | One carrier: handshake, frame dispatch, idle timeout, over either transport. |
@@ -140,7 +154,8 @@ Every queue is a fixed cap; nothing grows per frame or per stream.
 | Streams per carrier | 256 by default (§11), and the client's own `max_streams` if smaller | Negotiated per carrier. |
 | Carriers per session | 4 | Policy, not negotiated (§8.1). |
 | Sessions | 4096, then `ERROR`/`THROTTLED` | Bounds the token table. |
-| Retained streams after a carrier loss | 64 streams and 8 MiB per session (`retained_streams`, `retained_bytes`, the latter clamped to `streams × init_stream_window`) | §8.4's budgets. A retained entry is a record, not a stream: no socket, no task, no queued bytes, so this table costs tens of bytes a stream until `stream-resume` gives it a replay buffer to spend the byte cap on. |
+| Retained streams after a carrier loss | 64 streams and 8 MiB per session (`retained_streams`, `retained_bytes`, the latter clamped to `max_streams × init_stream_window`) | §8.4's budgets. A stream kept for a resume is a record plus its replay buffer; a session over either budget gives up its oldest streams, so what is held for a resume can never grow past 8 MiB however much was in flight. |
+| Replay buffer per stream | the bytes read from the origin and not yet confirmed by the client's `WINDOW`: at most one stream window (256 KiB) in flight, plus what the stream's queue and the carrier's channel hold (see the row above it) | A sender cannot exceed the credit it was granted, and the client grants it as it consumes, so the buffer is bounded by negotiation rather than by a number of its own (§7.4, §9.4). |
 | Data queued per WebTransport stream | 4 × 16 KiB frames (`STREAM_QUEUE`) | One stream's writer queue. A client that stops reading one stream fills it and the scheduler moves on; its WTP window (256 KiB) bounds the rest. |
 | Stream control frames per WebTransport stream | unbounded, one per `WINDOW`/`FIN`/`RESET` | A `WINDOW` is issued at most once per half-window of arrivals and its queue drains with the writer, so this holds a handful of small frames. It is separate from the data queue on purpose: a grant must never be dropped. |
 | Parked WebTransport streams per carrier | 256 (`max_streams`), a stream waiting for its `CONNECT` counts | A client that opens streams it never uses cannot cost more than this. |

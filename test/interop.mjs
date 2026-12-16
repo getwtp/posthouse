@@ -96,7 +96,9 @@ try {
     const caps = client.serverHello.caps.map((c) => c.id);
     assert.ok(caps.includes(P.CAPS.CARRIER), "server advertises a carrier");
     assert.ok(caps.includes(P.CAPS.SESSION_RESUME), "server advertises session-resume");
-    assert.ok(!caps.includes(P.CAPS.STREAM_RESUME), "server never advertises stream-resume");
+    // §3.5.2: `stream-resume` rides with `session-resume`, and this client did
+    // not offer it, so the handshake is not negotiated on this carrier.
+    assert.ok(caps.includes(P.CAPS.STREAM_RESUME), "server advertises stream-resume");
 
     const data = payload(200 * 1024);
     const id = client.open("127.0.0.1", origin.port);
@@ -116,7 +118,30 @@ try {
     client.send(P.resumeFrame([]));
     const error = await client.next((f) => f.type === P.T.ERROR);
     assert.equal(P.decodeError(error.payload).code, P.CODE.PROTOCOL_VIOLATION);
-    ok("RESUME is refused with PROTOCOL_VIOLATION, as promised by never advertising it");
+    ok("RESUME without a negotiated stream-resume is PROTOCOL_VIOLATION");
+  }
+
+  // ---- stream resumption: the handshake interoperates across implementations ----
+  {
+    const client = await TestClient.connectV2(relay.port, {
+      caps: [
+        { id: P.CAPS.CARRIER, value: Buffer.from([1]) },
+        { id: P.CAPS.SESSION_RESUME, value: Buffer.alloc(0) },
+        { id: P.CAPS.STREAM_RESUME, value: Buffer.alloc(0) },
+      ],
+    });
+    const caps = client.serverHello.caps.map((c) => c.id);
+    assert.ok(caps.includes(P.CAPS.STREAM_RESUME), "both sides offered it");
+    // §7.1: a client with nothing to resume says so explicitly.
+    client.send(P.resumeFrame([]));
+    const answer = await client.next((f) => f.type === P.T.RESUMED);
+    const entries = P.decodeResume(answer.payload);
+    assert.equal(entries.length, 0, "nothing to resume is an empty RESUMED");
+    // §7.4: once per carrier.
+    client.send(P.resumeFrame([]));
+    const error = await client.next((f) => f.type === P.T.ERROR);
+    assert.equal(P.decodeError(error.payload).code, P.CODE.PROTOCOL_VIOLATION);
+    ok("RESUME/RESUMED interoperate: empty handshake answered, a second one refused");
   }
 
   // ---- session token chain: a second carrier joins with the first's token ----

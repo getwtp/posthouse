@@ -55,6 +55,11 @@ pub struct Config {
     /// `session-resume` (§3.5). Off means a dropped carrier ends its streams
     /// and the session goes with it, exactly as a v1 connection does.
     pub session_resume: bool,
+    /// Whether this relay keeps per-stream offsets and a replay buffer so a
+    /// stream survives a carrier change, and advertises `stream-resume` (§7).
+    /// Requires [`Self::session_resume`]; without it a resume has nothing to
+    /// reattach to and the capability is ignored (§3.5.2).
+    pub stream_resume: bool,
     /// Streams one session may keep after their carrier went away (§8.4). The
     /// oldest goes first when it is reached.
     pub retained_streams: usize,
@@ -117,6 +122,7 @@ impl Default for Config {
             max_carriers_per_session: 4,
             session_grace: Duration::from_secs(30),
             session_resume: true,
+            stream_resume: true,
             // A page opens a handful of streams at once and reattaches one
             // carrier, so 64 is above any real resume and far below the carrier's
             // own stream limit.
@@ -175,11 +181,12 @@ impl Config {
 
     /// §8.4's byte cap: the relay's number, clamped to what the negotiated
     /// windows could ever put there — a stream cannot retain more than one
-    /// stream window of uncollected bytes (§7.4, §9.4).
+    /// stream window of uncollected bytes, so a carrier's worth of streams bounds
+    /// the ceiling (§7.4, §9.4).
     pub fn retained_byte_cap(&self) -> usize {
         crate::retain::Retention::byte_cap(
             self.retained_bytes,
-            self.retained_streams,
+            self.max_streams as usize,
             self.init_stream_window,
         )
     }

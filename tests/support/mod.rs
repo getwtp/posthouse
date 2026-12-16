@@ -14,13 +14,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
-use wtp::frame::PREFACE;
+use wtp::frame::{self, PREFACE};
 use wtp::wire::caps::{Cap, Encoding, CARRIER, CARRIER_WS, SESSION_RESUME, STREAM_RESUME};
 use wtp::wire::hello::{self, Hello};
+use wtp::wire::resume;
 
 use relayd::{codec, serve_ws, Config, Shared};
 
@@ -165,13 +167,13 @@ impl Carrier {
     pub async fn read(&mut self) -> Vec<Frame> {
         let message = tokio::time::timeout(Duration::from_secs(5), self.ws.next())
             .await
-            .expect("relay wrote nothing in five seconds")
-            .expect("carrier open")
-            .expect("carrier read");
+            .expect("relay wrote nothing in five seconds");
         match message {
-            Message::Binary(bytes) => decode(&bytes),
-            Message::Close(_) => Vec::new(),
-            other => panic!("unexpected carrier message: {other:?}"),
+            Some(Ok(Message::Binary(bytes))) => decode(&bytes),
+            // A carrier the relay closed under us — which is what §7.5's fence
+            // is — arrives either as a close or as a reset. Both mean "gone".
+            None | Some(Ok(Message::Close(_))) | Some(Err(_)) => Vec::new(),
+            Some(Ok(other)) => panic!("unexpected carrier message: {other:?}"),
         }
     }
 
@@ -216,6 +218,41 @@ fn decode(bytes: &[u8]) -> Vec<Frame> {
         .collect()
 }
 
+/// §7.2: sends `RESUME` and reads until `RESUMED`, filing any stream data that
+/// arrives in the same breath. The relay is allowed to answer and retransmit
+/// together, so a client that only looked for the answer would drop bytes.
+pub async fn resume_and_read(
+    carrier: &mut Carrier,
+    entries: &[(u32, u32, u32, u8, u16)],
+    got: &mut Vec<u8>,
+) -> (Vec<State>, bool) {
+    carrier.send(&resume(entries)).await;
+    let mut answer: Option<Vec<State>> = None;
+    let mut credit = 0u32;
+    let mut finished = false;
+    while answer.is_none() {
+        for frame in carrier.read().await {
+            match frame.kind {
+                frame::DATA if frame.stream == 1 => {
+                    credit += frame.payload.len() as u32;
+                    got.extend_from_slice(&frame.payload);
+                }
+                frame::FIN if frame.stream == 1 => finished = true,
+                _ => {}
+            }
+            if let Some(entries) = resumed(&frame) {
+                answer = Some(entries);
+            }
+        }
+        if credit > 0 {
+            carrier.send(&window(1, credit)).await;
+            carrier.send(&window(0, credit)).await;
+            credit = 0;
+        }
+    }
+    (answer.unwrap_or_default(), finished)
+}
+
 /// A `CONNECT` for one TCP stream to the echo origin. The address travels as the
 /// `ip` option so the relay never has to resolve anything (§6.2).
 pub fn connect(stream: u32, port: u16) -> Vec<u8> {
@@ -242,4 +279,68 @@ pub fn fin(stream: u32) -> Vec<u8> {
 
 pub fn window(stream: u32, increment: u32) -> Vec<u8> {
     codec::window(stream, increment)
+}
+
+/// §7.2: the client's half of the reattach handshake.
+pub fn resume(entries: &[(u32, u32, u32, u8, u16)]) -> Vec<u8> {
+    let states: Vec<resume::StreamState> = entries
+        .iter()
+        .map(
+            |(stream, recv_offset, sent_offset, flags, code)| resume::StreamState {
+                stream: *stream,
+                recv_offset: *recv_offset,
+                sent_offset: *sent_offset,
+                flags: *flags,
+                code: *code,
+            },
+        )
+        .collect();
+    codec::resume(&states).expect("encode resume")
+}
+
+/// One `RESUMED` entry, as the relay reported it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct State {
+    pub stream: u32,
+    pub recv_offset: u32,
+    pub sent_offset: u32,
+    pub flags: u8,
+    pub code: u16,
+}
+
+/// The `RESUMED` payload out of a frame, if that frame is one.
+pub fn resumed(frame: &Frame) -> Option<Vec<State>> {
+    if frame.kind != wtp::frame::RESUMED {
+        return None;
+    }
+    Some(
+        resume::decode(&frame.payload)
+            .expect("decode resumed")
+            .into_iter()
+            .map(|e| State {
+                stream: e.stream,
+                recv_offset: e.recv_offset,
+                sent_offset: e.sent_offset,
+                flags: e.flags,
+                code: e.code,
+            })
+            .collect(),
+    )
+}
+
+/// A TCP origin that writes `payload` as fast as the ring will take it and then
+/// closes. Deterministic bytes, so a resume can be compared rather than counted.
+pub async fn source(payload: Vec<u8>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind source");
+    let port = listener.local_addr().expect("source address").port();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let payload = payload.clone();
+            tokio::spawn(async move {
+                let _ = socket.write_all(&payload).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    port
 }

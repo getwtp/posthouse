@@ -11,7 +11,8 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use relayd::config::Config;
-use relayd::session::{CarrierSlot, OpenStream, Sessions, StreamCtl, StreamKind};
+use relayd::route::Route;
+use relayd::session::{CarrierSlot, Meta, OpenStream, Sessions, StreamCtl, StreamKind};
 use wtp::wire::caps::{Cap, CARRIER, CARRIER_WS};
 
 fn caps() -> Vec<Cap> {
@@ -23,6 +24,19 @@ fn limits() -> OpenStream {
         max_streams: 256,
         send_window: 262_144,
         recv_window: 262_144,
+    }
+}
+
+fn route(carrier: u64) -> std::sync::Arc<Route> {
+    let (tx, _rx) = mpsc::channel(4);
+    Route::new(carrier, tx)
+}
+
+fn meta() -> Meta {
+    Meta {
+        weight: 16,
+        parent: None,
+        dest: "127.0.0.1:443".to_string(),
     }
 }
 
@@ -46,7 +60,7 @@ async fn a_lost_carrier_retains_its_streams_up_to_its_budget() {
     let mut control = Vec::new();
     for id in [1u32, 3, 5, 7] {
         let opened = session
-            .open_stream(1, id, &limits(), StreamKind::Tcp)
+            .open_stream(1, id, &limits(), StreamKind::Tcp, meta(), route(1))
             .ok()
             .expect("stream opens");
         control.push(opened.ctl);
@@ -75,7 +89,7 @@ async fn a_retained_stream_gives_its_socket_back() {
         .attach(&[], 2, &caps(), 1, CarrierSlot::new(tx), ip(), CARRIER_WS)
         .expect("attach");
     let mut opened = session
-        .open_stream(1, 3, &limits(), StreamKind::Tcp)
+        .open_stream(1, 3, &limits(), StreamKind::Tcp, meta(), route(1))
         .ok()
         .expect("stream opens");
 
@@ -102,7 +116,7 @@ async fn a_session_told_not_to_keep_state_end_streams_with_their_carrier() {
         .attach(&[], 2, &caps(), 1, CarrierSlot::new(tx), ip(), CARRIER_WS)
         .expect("attach");
     let _opened = session
-        .open_stream(1, 3, &limits(), StreamKind::Tcp)
+        .open_stream(1, 3, &limits(), StreamKind::Tcp, meta(), route(1))
         .ok()
         .expect("stream opens");
 

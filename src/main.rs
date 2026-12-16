@@ -1,5 +1,7 @@
 //! `relayd [--port=N] [--host=ADDR] [--allow-private] [--ports=443,80|any]
-//!         [--wt-port=N] [--udp-ports=443|any] [--max-datagram=1200] …`
+//!         [--wt-port=N] [--udp-ports=443|any] [--max-datagram=1200]
+//!         [--session-resume=off] [--stream-resume=off]
+//!         [--retained-streams=N] [--retained-bytes=N] …`
 //!
 //! The listener prints the address it bound, so a harness can start it on port 0
 //! and read the real number back. With `--wt-port` it also serves WebTransport
@@ -48,6 +50,9 @@ fn main() {
     // off together, so a relay never advertises a session it would not keep.
     if flag("session-resume").as_deref() == Some("off") {
         cfg.session_resume = false;
+    }
+    if flag("stream-resume").as_deref() == Some("off") {
+        cfg.stream_resume = false;
     }
     if let Some(value) = flag("retained-streams").and_then(|v| v.parse().ok()) {
         cfg.retained_streams = value;

@@ -22,6 +22,7 @@ fn caps(version: u16) -> Caps {
         datagrams: true,
         datagram_channel: true,
         session_resume: true,
+        stream_resume: true,
     }
 }
 
@@ -59,8 +60,9 @@ fn the_server_advertises_ws_and_the_capabilities_it_actually_serves() {
         ..caps(VERSION_V2)
     });
     assert!(v2.iter().any(|c| c.id == SESSION_RESUME));
-    // `stream-resume` is never advertised: RESUME/RESUMED are not implemented.
-    assert!(!v2.iter().any(|c| c.id == wtp::wire::caps::STREAM_RESUME));
+    // `stream-resume` rides with `session-resume` when this relay keeps the
+    // bytes a resume needs; without the handshake it would be a promise it drops.
+    assert!(v2.iter().any(|c| c.id == wtp::wire::caps::STREAM_RESUME));
     // Datagrams are a promise about one carrier, so a relay not serving one
     // must not make it.
     assert!(!v2.iter().any(|c| c.id == DATAGRAM_RELIABILITY));
@@ -160,6 +162,35 @@ fn session_resume_is_advertised_only_by_a_relay_that_keeps_sessions() {
     // It is a session capability in version 2 only: a v1 peer is one
     // connection, one session, one carrier (§2.3).
     assert!(!server_caps(caps(1)).iter().any(|c| c.id == SESSION_RESUME));
+}
+
+#[test]
+fn stream_resume_is_advertised_only_with_session_resume_and_only_when_served() {
+    // §3.5.2: `stream-resume` without `session-resume` is meaningless, so the
+    // relay never offers the pair the other way round.
+    let with_session = server_caps(Caps {
+        stream_resume: false,
+        ..caps(VERSION_V2)
+    });
+    assert!(with_session.iter().any(|c| c.id == SESSION_RESUME));
+    assert!(!with_session
+        .iter()
+        .any(|c| c.id == wtp::wire::caps::STREAM_RESUME));
+
+    let both = server_caps(caps(VERSION_V2));
+    assert!(both.iter().any(|c| c.id == wtp::wire::caps::STREAM_RESUME));
+
+    let no_session = server_caps(Caps {
+        session_resume: false,
+        ..caps(VERSION_V2)
+    });
+    assert!(!no_session
+        .iter()
+        .any(|c| c.id == wtp::wire::caps::STREAM_RESUME));
+    // A v1 peer is offered neither.
+    assert!(!server_caps(caps(1))
+        .iter()
+        .any(|c| c.id == wtp::wire::caps::STREAM_RESUME));
 }
 
 #[test]

@@ -20,9 +20,15 @@ use crate::config::Config;
 use crate::negotiate::{advertised_carriers, session_caps_key};
 use crate::pool::Reusable;
 use crate::rate::Bucket;
+use crate::replay::Ledger;
 use crate::retain::{Retained, Retention};
+use crate::route::Route;
 use crate::sched::Gate;
 use crate::window::Window;
+
+mod resume;
+
+pub use resume::{Rebind, UNBOUND};
 
 pub type CarrierId = u64;
 pub type StreamId = u32;
@@ -144,23 +150,52 @@ pub struct StreamSlot {
     /// What this association may still send the relay (draft 02 §13). A UDP
     /// association has no window, so this is the whole bound on its inbound rate.
     pub ingress: Arc<Mutex<Bucket>>,
+    /// Where this stream's news goes now, and where it waits between carriers
+    /// (§7.5). The task holds this, so it outlives the carrier it started on.
+    pub route: Arc<Route>,
+    /// Byte offsets and the bytes this side must be able to send again (§7.2).
+    pub ledger: Arc<Mutex<Ledger>>,
+    /// What the scheduler needs to put the stream back in rotation on a new
+    /// carrier: its weight, its parent, and its pacing group (§3.5).
+    pub meta: Arc<Mutex<Meta>>,
 }
 
-/// One carrier, as the session holds it: where its frames go and the last id it
-/// may name in `GOAWAY`.
+/// The scheduling identity of a stream, kept so a resumed stream is scheduled
+/// the way its `CONNECT` asked rather than as a newcomer.
+#[derive(Clone, Debug, Default)]
+pub struct Meta {
+    pub weight: u8,
+    pub parent: Option<u32>,
+    pub dest: String,
+}
+
+/// One carrier, as the session holds it: where its frames go, the last id it may
+/// name in `GOAWAY`, and how to fence it (§7.5).
 #[derive(Clone)]
 pub struct CarrierSlot {
     pub tx: mpsc::Sender<CarrierMsg>,
     pub last_stream: Arc<AtomicUsize>,
     pub streams: Arc<AtomicUsize>,
+    /// §7.5: the session asks this carrier to close *now*, without `GOAWAY`, and
+    /// the carrier answers when it has — so the streams it held are not written
+    /// twice while they are being moved.
+    pub fence: mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl CarrierSlot {
     pub fn new(tx: mpsc::Sender<CarrierMsg>) -> Self {
+        Self::with_fence(tx, mpsc::unbounded_channel().0)
+    }
+
+    pub fn with_fence(
+        tx: mpsc::Sender<CarrierMsg>,
+        fence: mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
+    ) -> Self {
         Self {
             tx,
             last_stream: Arc::new(AtomicUsize::new(0)),
             streams: Arc::new(AtomicUsize::new(0)),
+            fence,
         }
     }
 }
@@ -174,6 +209,9 @@ struct Inner {
     /// Streams whose carrier went away, kept for the grace window (§8.4) and
     /// bounded by [`Config::retained_streams`] and [`Config::retained_byte_cap`].
     retained: Retention,
+    /// §3.5: both sides advertised `stream-resume`, so `RESUME`/`RESUMED` are
+    /// available on this session and the bytes a resume may need are retained.
+    stream_resume: bool,
     last_stream_id: u32,
     bytes_in: u64,
     bytes_out: u64,
@@ -235,6 +273,7 @@ impl Session {
                 carriers: HashMap::new(),
                 streams: HashMap::new(),
                 retained,
+                stream_resume: false,
                 last_stream_id: 0,
                 bytes_in: 0,
                 bytes_out: 0,
@@ -292,7 +331,15 @@ impl Session {
             }
             let key = session_caps_key(caps);
             match &inner.caps_key {
-                None => inner.caps_key = Some(key),
+                None => {
+                    inner.caps_key = Some(key);
+                    // §3.5.2: `stream-resume` requires `session-resume` on the
+                    // same side, so it is only ever on where both are, and the
+                    // session decides once — every later carrier must agree.
+                    inner.stream_resume = self.cfg.session_resume
+                        && self.cfg.stream_resume
+                        && caps.iter().any(|c| c.id == wtp::wire::caps::STREAM_RESUME);
+                }
                 Some(existing) if existing != &key => {
                     return Err(Error::new(
                         code::PROTOCOL_VIOLATION,
@@ -316,6 +363,8 @@ impl Session {
         id: StreamId,
         limits: &OpenStream,
         kind: StreamKind,
+        meta: Meta,
+        route: Arc<Route>,
     ) -> std::result::Result<Opened, OpenFailure> {
         if id == 0 {
             return Err(OpenFailure::Fault(Error::protocol("CONNECT on stream 0")));
@@ -370,6 +419,9 @@ impl Session {
                 self.cfg.udp_in_rate,
                 self.cfg.udp_in_burst,
             ))),
+            route,
+            ledger: Arc::new(Mutex::new(Ledger::new())),
+            meta: Arc::new(Mutex::new(meta)),
         };
         if let Some(c) = inner.carriers.get(&carrier) {
             c.streams.fetch_add(1, Ordering::Relaxed);
@@ -404,6 +456,7 @@ impl Session {
             if let Some(carrier) = inner.carriers.get(&slot.carrier) {
                 carrier.streams.fetch_sub(1, Ordering::Relaxed);
             }
+            slot.route.close();
         }
     }
 
@@ -411,13 +464,28 @@ impl Session {
         self.inner.lock().expect("session").streams.len()
     }
 
-    /// §8.4: what the session is holding for the grace window, and what it costs.
+    /// §8.4: what the session is holding for the grace window, and what it costs —
+    /// the records of streams that are gone and the live streams waiting for a
+    /// resume, because both are the same budget from the relay's side.
     pub fn retained_count(&self) -> usize {
-        self.inner.lock().expect("session").retained.len()
+        let inner = self.inner.lock().expect("session");
+        inner.retained.len()
+            + inner
+                .streams
+                .values()
+                .filter(|s| s.carrier == UNBOUND)
+                .count()
     }
 
     pub fn retained_bytes(&self) -> usize {
-        self.inner.lock().expect("session").retained.bytes()
+        let inner = self.inner.lock().expect("session");
+        inner.retained.bytes()
+            + inner
+                .streams
+                .values()
+                .filter(|slot| slot.carrier == UNBOUND)
+                .map(|slot| slot.ledger.lock().expect("ledger").buffered())
+                .sum::<usize>()
     }
 
     pub fn retained_ids(&self) -> Vec<StreamId> {
@@ -458,6 +526,11 @@ impl Session {
         let first = !inner.closed;
         inner.closed = true;
         inner.carriers.clear();
+        // A stream waiting for a carrier that will never come is told, rather
+        // than left parked on a session that no longer exists.
+        for slot in inner.streams.values() {
+            slot.route.close();
+        }
         inner.streams.clear();
         inner.retained.clear();
         first
@@ -593,7 +666,19 @@ impl Sessions {
                 .filter(|(_, s)| s.carrier == carrier)
                 .map(|(id, slot)| (*id, slot.clone()))
                 .collect();
+            let resumable = inner.stream_resume;
             for (id, slot) in pinned {
+                if resumable && slot.kind == StreamKind::Tcp {
+                    // §7.5: the stream is not lost with its carrier. It keeps its
+                    // socket, its offsets and its place in the id space, and it
+                    // waits for a `RESUME` that claims it. Nothing is written to
+                    // it until then: its route has no carrier.
+                    slot.route.unbind(carrier);
+                    if let Some(stored) = inner.streams.get_mut(&id) {
+                        stored.carrier = UNBOUND;
+                    }
+                    continue;
+                }
                 inner.streams.remove(&id);
                 if self.cfg.session_resume {
                     // The task behind this stream still holds an origin socket,
@@ -601,6 +686,7 @@ impl Sessions {
                     // forever if nothing told it to stop. It is a retained
                     // record now, not a live stream, so the socket ends too.
                     let _ = slot.ctl.send(StreamCtl::Reset);
+                    slot.route.close();
                     inner.retained.insert(
                         id,
                         Retained {
@@ -611,6 +697,17 @@ impl Sessions {
                         },
                     );
                 }
+            }
+            for (id, slot) in session.trim(&mut inner) {
+                inner.retained.insert(
+                    id,
+                    Retained {
+                        kind: slot.kind,
+                        client_fin: slot.recv_fin.load(Ordering::Relaxed),
+                        reset: None,
+                        buffered: 0,
+                    },
+                );
             }
             inner.generation += 1;
             (inner.carriers.is_empty(), inner.generation)
@@ -662,6 +759,20 @@ impl Sessions {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// What every live session is holding for streams it may still resume: how
+    /// many, and how many bytes. This is the number the memory gate asserts on,
+    /// and the number §8.4's budgets are supposed to bound.
+    pub fn retained_totals(&self) -> (usize, usize) {
+        let table = self.table.lock().expect("sessions");
+        let mut count = 0;
+        let mut bytes = 0;
+        for session in table.sessions.values() {
+            count += session.retained_count();
+            bytes += session.retained_bytes();
+        }
+        (count, bytes)
     }
 }
 

@@ -112,7 +112,10 @@ async fn handle_ws(shared: Arc<Shared>, socket: TcpStream, ip: IpAddr, permit: P
 /// Builds one carrier and drives it to its end. Every transport ends up here.
 pub async fn run_carrier(shared: Arc<Shared>, ip: IpAddr, link: Link) {
     let (tx, rx) = mpsc::channel(CARRIER_QUEUE);
-    let slot = CarrierSlot::new(tx.clone());
+    // §7.5: only the carrier the session holds a slot for can be fenced, so the
+    // channel exists from the start and the slot carries its sender.
+    let (fence_tx, fence_rx) = mpsc::unbounded_channel();
+    let slot = CarrierSlot::with_fence(tx.clone(), fence_tx.clone());
     let conn = Conn::new(
         shared.carrier_id(),
         shared.cfg.clone(),
@@ -125,6 +128,8 @@ pub async fn run_carrier(shared: Arc<Shared>, ip: IpAddr, link: Link) {
             last_stream: slot.last_stream,
             streams: slot.streams,
             frames: Pool::new(),
+            fence: fence_rx,
+            fence_tx,
         },
     );
     conn.run().await;

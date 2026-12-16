@@ -55,6 +55,9 @@ pub struct Caps {
     pub datagram_channel: bool,
     /// `session-resume`: this relay keeps a session across its carriers (§8.4).
     pub session_resume: bool,
+    /// `stream-resume`: this relay keeps a stream's offsets and the bytes it may
+    /// have to send again, so §7's handshake is available (§3.5.2).
+    pub stream_resume: bool,
 }
 
 /// §3.5's registry as this relay answers it. `carrier` and `resolve` are what a
@@ -96,6 +99,11 @@ pub fn server_caps(caps: Caps) -> Vec<Cap> {
     }
     if v2 && caps.session_resume {
         out.push(Cap::new(caps::SESSION_RESUME, false, &[]));
+        // §3.5.2: `stream-resume` requires `session-resume` on the same side, so
+        // it is only ever offered with it.
+        if caps.stream_resume {
+            out.push(Cap::new(caps::STREAM_RESUME, false, &[]));
+        }
     }
     out
 }

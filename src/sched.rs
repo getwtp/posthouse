@@ -388,6 +388,21 @@ impl Scheduler {
         Some(id)
     }
 
+    /// Drops every stream this scheduler served, giving each producer back the
+    /// queue room it was waiting for. A scheduler dies with its carrier; a stream
+    /// that outlives the carrier through a resume must not be left parked on a
+    /// queue nobody will ever drain.
+    pub fn discard(&mut self) {
+        for id in self
+            .streams
+            .values()
+            .map(|stream| stream.id)
+            .collect::<Vec<u32>>()
+        {
+            self.close(id);
+        }
+    }
+
     /// Items still queued across every stream, for tests and for the soak's
     /// memory assertions.
     pub fn queued(&self) -> usize {
@@ -573,6 +588,38 @@ mod tests {
         sched.close(1);
         sched.grant(1, 16_384);
         assert!(!sched.is_open(1), "a released stream takes no more credit");
+    }
+
+    /// §7.5: a stream that outlives its carrier must not be left parked on a
+    /// queue the dead carrier will never drain.
+    #[tokio::test]
+    async fn discarding_a_scheduler_gives_its_streams_their_room_back() {
+        let gate = Gate::new();
+        let mut sched = Scheduler::new();
+        sched.open(
+            1,
+            DEFAULT_WEIGHT,
+            None,
+            "127.0.0.1:443".to_string(),
+            Arc::new(Window::new(1 << 16)),
+            gate.clone(),
+        );
+        for _ in 0..QUEUE_ITEMS {
+            assert!(sched.push(1, Item::Data(Bytes::from_static(b"x"))));
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), gate.room())
+                .await
+                .is_err(),
+            "the producer is parked while the queue is full"
+        );
+        sched.discard();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), gate.room())
+                .await
+                .is_ok(),
+            "the stream can carry on after its carrier is gone"
+        );
     }
 
     /// A queue is bounded: the producer parks rather than growing it.

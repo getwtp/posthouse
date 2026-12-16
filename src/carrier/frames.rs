@@ -12,7 +12,8 @@ use super::{Conn, Fatal};
 use crate::address;
 use crate::codec;
 use crate::forward::{self, Target};
-use crate::session::{CarrierMsg, Lookup, OpenFailure, OpenStream, StreamCtl, StreamKind};
+use crate::route::Route;
+use crate::session::{CarrierMsg, Lookup, Meta, OpenFailure, OpenStream, StreamCtl, StreamKind};
 use crate::udp;
 
 /// §9.3: the ceiling both ledgers share.
@@ -73,6 +74,7 @@ impl Conn {
     /// `RESET` is delivered even when the client's WebTransport stream for it has
     /// not arrived yet, because a refusal routinely beats it there.
     pub(crate) async fn refuse(&mut self, id: u32, code: u16, reason: &str) {
+        self.ledgers.with(id, |ledger| ledger.reset(code));
         let reset = Bytes::from(codec::reset(id, code, reason));
         self.write_ctl(id, reset).await;
         self.link.retire(id);
@@ -80,6 +82,26 @@ impl Conn {
 
     pub(crate) async fn on_frame(&mut self, f: codec::Frame<'_>) -> Result<(), Fatal> {
         let v2 = self.version >= VERSION_V2;
+        // §7.1: on a session that negotiated `stream-resume`, `RESUME` is the
+        // first frame after `HELLO`. A client that sends something else either
+        // finished its handshake already or never meant to hold a session, and
+        // either way nothing waits for it.
+        if self.stream_resume && !self.resume_seen {
+            if f.kind == wf::RESUME {
+                return self.on_resume(f.payload).await;
+            }
+            if let Some(session) = self.session.clone() {
+                if session.unbound_count() > 0 {
+                    if f.kind == wf::CONNECT {
+                        // §7.4: a new stream waits for `RESUMED`.
+                        self.refuse(f.stream, PROTOCOL_VIOLATION, "CONNECT before RESUME")
+                            .await;
+                        return Ok(());
+                    }
+                    session.drop_unbound(INVALID_STREAM);
+                }
+            }
+        }
         match f.kind {
             wf::CONNECT => self.on_connect(f).await,
             wf::DATA => self.on_data(f).await,
@@ -132,17 +154,17 @@ impl Conn {
                 Ok(())
             }
             wf::RESUME => {
-                // §7.4: only once both sides advertised stream-resume, which this
-                // build never does. A v1 peer does not know the id and ignores it.
+                // §7.4: only once both sides advertised stream-resume. A v1 peer
+                // does not know the id and ignores it.
                 if v2 {
-                    Err(Fatal::new(
-                        PROTOCOL_VIOLATION,
-                        "RESUME without stream-resume",
-                    ))
+                    self.on_resume(f.payload).await
                 } else {
                     Ok(())
                 }
             }
+            // `RESUMED` travels one way only, and a client that sends one is
+            // telling this relay nothing it can use.
+            wf::RESUMED => Ok(()),
             _ => Ok(()),
         }
     }
@@ -164,7 +186,15 @@ impl Conn {
         } else {
             StreamKind::Tcp
         };
-        let opened = match session.open_stream(self.id, id, &limits, kind) {
+        // §7.5: the route is what lets this stream outlive the carrier it was
+        // opened on. It starts bound to the carrier that saw the CONNECT.
+        let route = Route::new(self.id, self.carrier_tx.clone());
+        let meta = Meta {
+            weight: req.weight(),
+            parent: parent_of(&req),
+            dest: format!("{}:{}", req.host, req.port),
+        };
+        let opened = match session.open_stream(self.id, id, &limits, kind, meta, route) {
             Ok(opened) => opened,
             Err(OpenFailure::Fault(err)) => return Err(Fatal::from(err)),
             Err(OpenFailure::Refused(code, reason)) => {
@@ -180,6 +210,7 @@ impl Conn {
             }
         };
         self.last_stream.store(id as usize, Ordering::Relaxed);
+        self.ledgers.insert(id, opened.slot.ledger.clone());
 
         // §6.4's order: the version first, then the carrier, then the policy on
         // the destination. Every one of them is a `RESET` on this stream and the
@@ -269,6 +300,7 @@ impl Conn {
             }));
             return Ok(());
         }
+        let resume = session.stream_resume();
         tokio::spawn(forward::run(forward::Stream {
             id,
             carrier: self.id,
@@ -280,6 +312,7 @@ impl Conn {
             slot: opened.slot,
             ctl: opened.ctl,
             cfg: self.cfg.clone(),
+            resume,
         }));
         Ok(())
     }
@@ -314,6 +347,8 @@ impl Conn {
 
         let len = f.payload.len() as u32;
         self.debit(&slot, len)?;
+        // §7.2: the offset the peer must resume sending from.
+        slot.ledger.lock().expect("ledger").received(len);
         if !session.add_bytes_in(len as u64) {
             return Err(Fatal::new(
                 THROTTLED,
@@ -405,6 +440,13 @@ impl Conn {
                     return Ok(());
                 }
                 slot.send_window.grant(increment);
+                // §7.4: what the client confirms consuming never goes out again,
+                // so the replay buffer gives those bytes back here and nowhere
+                // else.
+                slot.ledger
+                    .lock()
+                    .expect("ledger")
+                    .consumed_credit(increment);
                 self.pump().await;
                 Ok(())
             }
@@ -429,6 +471,7 @@ impl Conn {
 
     async fn fin(&mut self, _id: u32, slot: &crate::session::StreamSlot) {
         slot.recv_fin.store(true, Ordering::Relaxed);
+        slot.ledger.lock().expect("ledger").client_fin();
         let _ = slot.ctl.send(StreamCtl::Fin);
     }
 

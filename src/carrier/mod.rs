@@ -12,6 +12,7 @@
 mod datagram;
 mod frames;
 pub mod link;
+mod resume;
 
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,6 +31,7 @@ use crate::codec;
 use crate::config::{Config, CARRIER_QUEUE};
 use crate::negotiate;
 use crate::pool::Pool;
+use crate::replay::Ledgers;
 use crate::sched::{Emit, Item, Scheduler};
 use crate::session::{CarrierId, CarrierMsg, CarrierSlot, RecvLedger, Session, Sessions};
 use crate::window::Window;
@@ -46,6 +48,10 @@ pub struct CarrierChannel {
     pub frames: Arc<Pool>,
     pub last_stream: Arc<AtomicUsize>,
     pub streams: Arc<AtomicUsize>,
+    /// §7.5: how the session tells this carrier to close now, and where the
+    /// carrier answers that it has.
+    pub fence: mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>>,
+    pub fence_tx: mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
 }
 
 /// What one carrier's `HELLO` exchange settled (§4.1, §11): the effective value
@@ -87,6 +93,18 @@ pub struct Conn {
     pub sched: Scheduler,
     /// Raised by a stream's writer when a stalled stream has room again.
     drained: Option<Arc<tokio::sync::Notify>>,
+    /// §7.5: the session asks for this carrier to close; the carrier answers here.
+    fence: mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>>,
+    /// The sending half, handed to the session when this carrier joins.
+    fence_tx: mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
+    /// The fence we are answering, taken when the request arrives.
+    fenced: Option<tokio::sync::oneshot::Sender<()>>,
+    /// §3.5: both sides advertised `stream-resume` for this session.
+    stream_resume: bool,
+    /// §7.4: `RESUME` is once per carrier, and nothing else may arrive first.
+    resume_seen: bool,
+    /// The per-stream offsets and replay buffers this carrier serves.
+    ledgers: Ledgers,
 }
 
 impl Conn {
@@ -104,6 +122,8 @@ impl Conn {
             last_stream,
             streams,
             frames,
+            fence,
+            fence_tx,
         } = channel;
         let drained = link.drained_signal();
         Self {
@@ -134,6 +154,12 @@ impl Conn {
             streams,
             sched: Scheduler::new(),
             drained,
+            fence,
+            fence_tx,
+            fenced: None,
+            stream_resume: false,
+            resume_seen: false,
+            ledgers: Ledgers::default(),
         }
     }
 
@@ -150,6 +176,15 @@ impl Conn {
         loop {
             tokio::select! {
                 biased;
+                // §7.5: a fenced carrier stops before it writes anything else, and
+                // closes without `GOAWAY` — whose implicit reset would kill the
+                // streams that are being moved off it.
+                request = self.fence.recv() => {
+                    if let Some(answer) = request {
+                        self.fenced = Some(answer);
+                    }
+                    break;
+                }
                 inbound = self.link.recv() => {
                     idle.as_mut().reset(tokio::time::Instant::now() + self.cfg.idle_timeout);
                     let outcome = self.on_inbound(inbound).await;
@@ -271,11 +306,7 @@ impl Conn {
         let (tx, rx) = mpsc::channel(CARRIER_QUEUE);
         self.rx = rx;
         self.carrier_tx = tx.clone();
-        let slot = CarrierSlot {
-            tx,
-            last_stream: self.last_stream.clone(),
-            streams: self.streams.clone(),
-        };
+        let slot = CarrierSlot::with_fence(tx, self.fence_tx.clone());
         let session = self
             .sessions
             .attach(
@@ -327,6 +358,7 @@ impl Conn {
             remaining: self.cfg.init_session_window,
             consumed: 0,
         }));
+        self.stream_resume = session.stream_resume();
         self.session = Some(session);
 
         let reply = Hello {
@@ -355,6 +387,7 @@ impl Conn {
                 },
                 datagram_channel: accept_datagram > 0,
                 session_resume: self.cfg.session_resume,
+                stream_resume: self.cfg.stream_resume,
             }),
         };
         let encoding = if version >= VERSION_V2 {
@@ -379,9 +412,16 @@ impl Conn {
             CarrierMsg::Fin { id } => {
                 self.sched.push(id, Item::Fin);
             }
-            CarrierMsg::Dialed { id, dest } => self.sched.rebind(id, dest),
+            CarrierMsg::Dialed { id, dest } => {
+                self.sched.rebind(id, dest.clone());
+                // §3.5: the pacing group follows the stream to its next carrier.
+                if let Some(session) = &self.session {
+                    session.note_dialed(self.id, id, dest);
+                }
+            }
             CarrierMsg::Reset { id, code, reason } => {
                 self.sched.close(id);
+                self.ledgers.with(id, |ledger| ledger.reset(code));
                 let reset = Bytes::from(codec::reset(id, code, &reason));
                 let sent = self.write_ctl(id, reset).await;
                 self.link.retire(id);
@@ -425,6 +465,14 @@ impl Conn {
         let cap = self.cfg.burst_bytes;
         let mut fed = 0usize;
         loop {
+            // §7.5: a fence is honoured here as well as in the main loop, because
+            // this loop is where a carrier spends its time when the client is
+            // reading slowly. Answering it late would let this carrier write
+            // bytes a resumed stream is already sending again.
+            if let Ok(answer) = self.fence.try_recv() {
+                self.fenced = Some(answer);
+                return false;
+            }
             if fed >= cap {
                 if !self.link.flush().await {
                     return false;
@@ -448,12 +496,16 @@ impl Conn {
                     if let Some(session) = &self.session {
                         session.add_bytes_out(len as u64);
                     }
+                    // §7.2: what has actually gone out is what a resume may be
+                    // asked to repeat from.
+                    self.ledgers.with(id, |ledger| ledger.written(len as u32));
                     fed += len;
                 }
                 Emit::Fin(id) => {
                     if !self.write_ctl(id, Bytes::from(codec::fin(id))).await {
                         return false;
                     }
+                    self.ledgers.with(id, |ledger| ledger.relay_fin());
                     // The stream is over and nothing else may be queued for it:
                     // releasing it here is what keeps the rotation bounded.
                     self.link.finish_stream(id);
@@ -472,6 +524,7 @@ impl Conn {
             if !self.write_ctl(id, Bytes::from(codec::fin(id))).await {
                 return false;
             }
+            self.ledgers.with(id, |ledger| ledger.relay_fin());
             self.link.finish_stream(id);
             self.sched.close(id);
         }
@@ -510,10 +563,18 @@ impl Conn {
     }
 
     async fn close(&mut self) {
+        // Nothing this carrier was holding will ever be written, so the streams
+        // still queued here get their room back before anyone waits on it again.
+        self.sched.discard();
         if let Some(session) = self.session.take() {
             self.sessions.detach(&session, self.id);
         }
         self.link.close().await;
+        // §7.5: the session waits for this before it retransmits anywhere else,
+        // so it has to be answered after the transport is really shut.
+        if let Some(answer) = self.fenced.take() {
+            let _ = answer.send(());
+        }
     }
 
     /// §11.1: the largest payload this carrier may put in one datagram for

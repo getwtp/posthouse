@@ -156,6 +156,23 @@ pub fn goaway(last_stream: u32, code: u16, reason: &str) -> Vec<u8> {
     out
 }
 
+/// §7.2: one side's half of the reattach handshake. `RESUME` and `RESUMED` share
+/// a payload layout (§7.3), so they share this builder and differ only in type.
+pub fn resume(entries: &[wtp::wire::resume::StreamState]) -> Result<Vec<u8>> {
+    handshake(frame::RESUME, entries)
+}
+
+pub fn resumed(entries: &[wtp::wire::resume::StreamState]) -> Result<Vec<u8>> {
+    handshake(frame::RESUMED, entries)
+}
+
+fn handshake(kind: u8, entries: &[wtp::wire::resume::StreamState]) -> Result<Vec<u8>> {
+    let payload = wtp::wire::resume::encode(entries)?;
+    let mut out = Vec::new();
+    frame::put_frame(&mut out, kind, 0, 0, &payload);
+    Ok(out)
+}
+
 pub fn hello(h: &Hello, encoding: Encoding) -> Result<Vec<u8>> {
     let payload = wtp::wire::hello::encode(h, encoding)?;
     let mut out = Vec::new();
