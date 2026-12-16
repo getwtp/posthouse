@@ -189,10 +189,26 @@ sign of the difference is not stable across runs, so no percentage is quoted
 here — while a second carrier halved the time (1.94× and 2.00×), and the
 stalled-stream-alone control finished at the one-carrier time. On
 WebTransport, 32 streams × 256 KiB through 5% datagram loss completed in 2.19 s
-with no stall and 2.15 s with one stream stalled (−2.0%, inside the trial range),
-every moving stream byte-exact, at a peak relay RSS of 32.2 MiB and 61.8 MiB
-respectively. The stall costs no measurable time and about 30 MiB of relay
-memory. Raw numbers and method:
+with no stall and 2.15 s with one stream stalled (−2.0%, inside the trial range)
+on the CI bench host, every moving stream byte-exact.
+
+**A stalled stream costs no measurable relay memory either.** `bench/coupling-wt.mjs`
+starts a `posthouse` per trial and reads that one process's own peak, because a
+process's `PeakWorkingSet64` is a lifetime peak: read off a relay that outlives
+its rows, it is the sum of those rows. Device run (DESKTOP-OKF8SI2, Windows 11,
+Node 24), 32 streams × 256 KiB at 5% datagram loss, 3 trials per row, every
+moving stream byte-exact: 24.7–25.7 MiB of working set for 0, 1, 2, 4, 8 and 16
+stalled streams of 32, over an idle relay's 8–9.5 MiB. Windows working-set
+numbers, comparable only with each other. The "about 30 MiB per stalled stream"
+this section first carried (32.2 MiB against 61.8 MiB) was the bench and not the
+relay (`wayfarer#87`).
+
+**One open question, which is not about stalls.** Reusing one relay for
+back-to-back 32-stream runs ratchets its working set ~9.5 MiB per run — identical
+with 0 or 1 stalled streams, still climbing at 15 runs (151.7 MiB), released to
+11.5 MiB within ~20 s of idling. Whether that is relay state held past carrier
+close or the host heap keeping freed pages is unmeasured; it is a relay-lifetime
+memory question (`wayfarer#92`), not a stall cost. Raw numbers and method:
 [getwtp/wayfarer's `bench/README.md`](https://github.com/getwtp/wayfarer/blob/main/bench/README.md),
 "Carrier coupling on both relays".
 
