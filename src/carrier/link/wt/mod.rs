@@ -34,7 +34,10 @@ const INBOUND_QUEUE: usize = 32;
 
 /// How long the control stream gets to deliver its last frame before the
 /// connection closes. A QUIC close abandons whatever is still buffered on a
-/// stream, and the last frame is usually the `ERROR` that says why.
+/// stream, and the last frame is usually the `ERROR` that says why. It is also
+/// the bound on the teardown itself: a peer that acknowledges finishes inside
+/// it, and a peer that has vanished is charged this instead of the negotiated
+/// idle timeout.
 const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_millis(150);
 
 pub struct WtLink {
@@ -276,8 +279,20 @@ impl WtLink {
 
     pub async fn close(&mut self) {
         if let Some(mut control) = self.control.take() {
-            let _ = control.finish().await;
-            tokio::time::sleep(CLOSE_GRACE).await;
+            // The `FIN` is owed to a peer that is still there, so it keeps its
+            // grace and then the read behind it. A peer that is *not* there
+            // cannot acknowledge anything: waiting for it would hold this
+            // carrier — its streams, its buffers, its connection and its
+            // per-address slot — until QUIC gives up at the idle timeout, which
+            // is 30 s by default and 120 s against a browser that advertises it.
+            // The same grace bounds that case, so a vanished peer costs the
+            // bound and a live one still gets its frame.
+            if tokio::time::timeout(CLOSE_GRACE, control.finish())
+                .await
+                .is_ok()
+            {
+                tokio::time::sleep(CLOSE_GRACE).await;
+            }
         }
         self.connection.close(VarInt::from_u32(0), b"");
     }
