@@ -17,11 +17,10 @@ env:
   # The wire contract, the golden vectors and the reference relay are
   # getwtp/wayfarer, and this repository pins them rather than copying them.
   #
-  # Pinned by commit, not by tag, on purpose: wayfarer's last release (v1.1.0)
-  # predates the v2 wire and the relay's own modules, so no tag contains what
-  # these tests speak yet. This is the commit the split was cut from; bump it —
-  # and go back to a tag — when wayfarer tags a release that does.
-  WAYFARER: df45e803bdb84936ddf5afd14f4906aa1de75363
+  # The wire contract, the reference relay and its test client, at the first
+  # wayfarer release that contains the v2 wire: the split landed in it, so this
+  # is a tag again rather than the commit the split was cut from.
+  WAYFARER: v1.2.0
   WTP_RELAY_DIR: ${{ github.workspace }}/wayfarer/relay
 
 jobs:
