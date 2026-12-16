@@ -62,6 +62,10 @@ pub struct Config {
     pub burst_bytes: usize,
     /// Whether this relay schedules by `weight` and `parent` (§3.5).
     pub priority: bool,
+    /// Whether this relay serves a WebTransport carrier (§3.5.1 value 3). Set
+    /// when the endpoint is listening and never assumed: advertising the carrier
+    /// is a promise to accept an attach on it.
+    pub webtransport: bool,
 }
 
 impl Default for Config {
@@ -83,6 +87,7 @@ impl Default for Config {
             max_sessions: 4096,
             burst_bytes: BURST_BYTES,
             priority: true,
+            webtransport: false,
         }
     }
 }

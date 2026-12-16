@@ -1,27 +1,30 @@
-//! One carrier: a single WebSocket with its own `HELLO`, windows, `PING` state
-//! and lifetime (draft 02 §1, §8.2).
+//! One carrier: a single transport connection with its own `HELLO`, windows,
+//! `PING` state and lifetime (draft 02 §1, §8.2).
 //!
 //! The relay answers a client's `HELLO` rather than speaking first: the version
 //! the answer settles decides the caps encoding (§3.4), so it cannot be written
 //! before the offer is read.
+//!
+//! Nothing here knows which transport it is on. `link` hands up whole frames and
+//! takes them back out again, whether they travel as one WebSocket's coalesced
+//! messages or as one WebTransport stream per WTP stream.
 
 mod frames;
+pub mod link;
 
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use futures_util::{SinkExt, StreamExt};
-use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::{Bytes, Message};
-use tokio_tungstenite::WebSocketStream;
-use wtp::code::{PROTOCOL_VIOLATION, THROTTLED};
-use wtp::wire::caps::Encoding;
+use tokio_tungstenite::tungstenite::Bytes;
+use wtp::code::{BLOCKED_BY_POLICY, PROTOCOL_VIOLATION, THROTTLED};
+use wtp::wire::caps::{self, Encoding};
 use wtp::wire::hello::{self, Hello};
 use wtp::wire::VERSION_V2;
 use wtp::Error;
 
+use crate::carrier::link::{Inbound, Link};
 use crate::codec;
 use crate::config::{Config, CARRIER_QUEUE};
 use crate::negotiate;
@@ -52,7 +55,7 @@ pub struct Conn {
     pub cfg: Arc<Config>,
     pub sessions: Arc<Sessions>,
     pub ip: IpAddr,
-    pub ws: WebSocketStream<TcpStream>,
+    pub link: Link,
     pub rx: mpsc::Receiver<CarrierMsg>,
     pub session: Option<Arc<Session>>,
     pub version: u16,
@@ -68,7 +71,8 @@ pub struct Conn {
     /// Which stream's bytes go out next, and how many of them may be in flight
     /// ahead of the socket (§3.5).
     pub sched: Scheduler,
-    greeted: bool,
+    /// Raised by a stream's writer when a stalled stream has room again.
+    drained: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Conn {
@@ -77,7 +81,7 @@ impl Conn {
         cfg: Arc<Config>,
         sessions: Arc<Sessions>,
         ip: IpAddr,
-        ws: WebSocketStream<TcpStream>,
+        link: Link,
         channel: CarrierChannel,
     ) -> Self {
         let CarrierChannel {
@@ -87,12 +91,13 @@ impl Conn {
             streams,
             frames,
         } = channel;
+        let drained = link.drained_signal();
         Self {
             id,
             cfg,
             sessions,
             ip,
-            ws,
+            link,
             rx,
             session: None,
             version: 1,
@@ -111,7 +116,7 @@ impl Conn {
             last_stream,
             streams,
             sched: Scheduler::new(),
-            greeted: false,
+            drained,
         }
     }
 
@@ -119,7 +124,7 @@ impl Conn {
     pub async fn run(mut self) {
         if let Err(fatal) = self.handshake().await {
             self.fail(fatal.code, &fatal.reason).await;
-            self.cleanup();
+            self.close().await;
             return;
         }
 
@@ -128,13 +133,25 @@ impl Conn {
         loop {
             tokio::select! {
                 biased;
-                message = self.ws.next() => {
-                    let Some(Ok(message)) = message else { break };
+                inbound = self.link.recv() => {
                     idle.as_mut().reset(tokio::time::Instant::now() + self.cfg.idle_timeout);
-                    if let Err(fatal) = self.on_message(message).await {
+                    let outcome = self.on_inbound(inbound).await;
+                    if let Err(fatal) = outcome {
                         if fatal.code != 0 {
                             self.fail(fatal.code, &fatal.reason).await;
                         }
+                        break;
+                    }
+                }
+                // A stalled stream's writer has room again: serve whatever the
+                // rotation had to pass over, without waiting for a frame.
+                () = async {
+                    match &self.drained {
+                        Some(signal) => signal.notified().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    if !self.pump().await {
                         break;
                     }
                 }
@@ -165,26 +182,40 @@ impl Conn {
                 }
             }
         }
-        self.cleanup();
+        self.close().await;
+    }
+
+    async fn on_inbound(&mut self, inbound: Inbound) -> Result<(), Fatal> {
+        match inbound {
+            Inbound::Control(bytes) => self.on_message(&bytes).await,
+            Inbound::Stream(id, bytes) => self.on_stream_frames(id, &bytes).await,
+            Inbound::Bind(id) => {
+                self.on_bind(id);
+                Ok(())
+            }
+            Inbound::Fault(code, reason) => Err(Fatal::new(code, &reason)),
+            Inbound::Closed => Err(Fatal::new(0, "")),
+        }
+    }
+
+    pub async fn on_message(&mut self, bytes: &[u8]) -> Result<(), Fatal> {
+        // Decoded straight out of the message the carrier read: no copy of the
+        // message and no copy per frame, only the one copy a `DATA` payload
+        // needs to own itself.
+        let frames = codec::decode_message(bytes, self.cfg.max_frame)?;
+        for frame in frames {
+            self.on_frame(frame).await?;
+        }
+        Ok(())
     }
 
     async fn handshake(&mut self) -> Result<(), Fatal> {
-        let first = self
-            .ws
-            .next()
-            .await
-            .ok_or_else(|| Fatal::new(PROTOCOL_VIOLATION, "closed before HELLO"))?
-            .map_err(|err| Fatal::new(PROTOCOL_VIOLATION, &err.to_string()))?;
-        let bytes = match first {
-            Message::Binary(bytes) => bytes.to_vec(),
-            Message::Close(_) => return Err(Fatal::new(PROTOCOL_VIOLATION, "closed before HELLO")),
-            _ => return Err(Fatal::new(PROTOCOL_VIOLATION, "text frame")),
+        let first = match self.link.recv().await {
+            Inbound::Control(bytes) => bytes,
+            Inbound::Fault(code, reason) => return Err(Fatal::new(code, &reason)),
+            _ => return Err(Fatal::new(PROTOCOL_VIOLATION, "closed before HELLO")),
         };
-        if bytes.len() < codec::PREFACE.len() || &bytes[..codec::PREFACE.len()] != codec::PREFACE {
-            return Err(Fatal::new(PROTOCOL_VIOLATION, "bad preface"));
-        }
-        let frames = codec::decode_message(&bytes[codec::PREFACE.len()..], self.cfg.max_frame)
-            .map_err(Fatal::from)?;
+        let frames = codec::decode_message(&first, self.cfg.max_frame).map_err(Fatal::from)?;
         let hello_frame = frames
             .first()
             .filter(|f| f.kind == wtp::frame::HELLO)
@@ -199,6 +230,16 @@ impl Conn {
 
         let version =
             negotiate::select_version(hello.version, self.cfg.max_version).map_err(Fatal::from)?;
+        // §8.2: carriers and capabilities are v2 concepts, so a v1 handshake on a
+        // WebTransport connection has no session to join. Refusing it here ends
+        // this carrier and nothing else.
+        if self.link.kind() != caps::CARRIER_WS && (version < VERSION_V2 || !self.cfg.webtransport)
+        {
+            return Err(Fatal::new(
+                BLOCKED_BY_POLICY,
+                "no webtransport carrier for version 1",
+            ));
+        }
         // §2.3: version 1 is one connection, one session, one carrier, so a v1
         // HELLO cannot carry a token that would attach a second one.
         if version < VERSION_V2 && !hello.session.is_empty() {
@@ -219,7 +260,15 @@ impl Conn {
         };
         let session = self
             .sessions
-            .attach(&hello.session, version, &hello.caps, self.id, slot, self.ip)
+            .attach(
+                &hello.session,
+                version,
+                &hello.caps,
+                self.id,
+                slot,
+                self.ip,
+                self.link.kind(),
+            )
             .map_err(Fatal::from)?;
         let token = if version >= VERSION_V2 {
             session.token().map(|t| t.to_vec()).unwrap_or_default()
@@ -250,9 +299,11 @@ impl Conn {
             init_stream_window: self.cfg.init_stream_window,
             init_session_window: self.cfg.init_session_window,
             max_frame: self.cfg.max_frame,
-            // No datagram carrier exists in this build, so `max_datagram` is 0.
+            // No datagram path exists in this build — A3 owns UDP associations
+            // and `DATAGRAM` — so `max_datagram` is 0 and carrier value 4 is
+            // never advertised.
             max_datagram: 0,
-            caps: negotiate::server_caps(version, self.cfg.priority),
+            caps: negotiate::server_caps(version, self.cfg.priority, self.cfg.webtransport),
         };
         let encoding = if version >= VERSION_V2 {
             Encoding::V2
@@ -279,7 +330,10 @@ impl Conn {
             CarrierMsg::Dialed { id, dest } => self.sched.rebind(id, dest),
             CarrierMsg::Reset { id, code, reason } => {
                 self.sched.close(id);
-                return self.write(codec::reset(id, code, &reason)).await;
+                let reset = Bytes::from(codec::reset(id, code, &reason));
+                let sent = self.write_ctl(id, reset).await;
+                self.link.retire(id);
+                return sent;
             }
             CarrierMsg::Frame(frame) => return self.write(frame).await,
         }
@@ -288,25 +342,32 @@ impl Conn {
 
     /// Writes whatever the rotation serves, up to the burst window, then flushes.
     /// A short write is normal: the rest waits for the next window or drain.
+    ///
+    /// A stream the carrier cannot write right now — no WebTransport stream for
+    /// it yet, or its writer queue full because the client stopped reading it —
+    /// is skipped without spending its share, so it cannot hold up a neighbour.
     async fn pump(&mut self) -> bool {
         let cap = self.cfg.burst_bytes;
         let mut fed = 0usize;
         loop {
             if fed >= cap {
-                if !self.flush().await {
+                if !self.link.flush().await {
                     return false;
                 }
                 fed = 0;
             }
-            let Some(emit) = self.sched.next(&self.send_window, self.cfg.max_frame) else {
-                break;
+            let emit = {
+                let ready = |id: u32| self.link.can_write(id);
+                self.sched
+                    .next(&self.send_window, self.cfg.max_frame, &ready)
             };
+            let Some(emit) = emit else { break };
             match emit {
                 Emit::Data(id, bytes) => {
                     let mut frame = self.frames.take();
                     codec::data_into(&mut frame, id, &bytes, false);
                     let len = bytes.len();
-                    if !self.feed(Bytes::from_owner(frame)).await {
+                    if !self.link.write_data(id, Bytes::from_owner(frame)).await {
                         return false;
                     }
                     if let Some(session) = &self.session {
@@ -315,62 +376,69 @@ impl Conn {
                     fed += len;
                 }
                 Emit::Fin(id) => {
-                    if !self.feed(Bytes::from(codec::fin(id))).await {
+                    if !self.write_ctl(id, Bytes::from(codec::fin(id))).await {
                         return false;
                     }
+                    // The stream is over and nothing else may be queued for it:
+                    // releasing it here is what keeps the rotation bounded.
+                    self.link.finish_stream(id);
+                    self.sched.close(id);
                 }
             }
         }
         // Ends of stream are ordered behind their own bytes by the rotation, and
         // they are not part of the byte budget.
-        while let Some(id) = self.sched.take_fin() {
-            if !self.feed(Bytes::from(codec::fin(id))).await {
+        loop {
+            let next = {
+                let ready = |id: u32| self.link.can_write(id);
+                self.sched.take_fin(&ready)
+            };
+            let Some(id) = next else { break };
+            if !self.write_ctl(id, Bytes::from(codec::fin(id))).await {
                 return false;
             }
+            self.link.finish_stream(id);
+            self.sched.close(id);
         }
-        self.flush().await
+        self.link.flush().await
     }
 
-    /// Queues one already-encoded frame on the WebSocket without flushing it, so
-    /// a burst of frames costs one write.    ///
-    /// The frame is handed over by ownership, not copied in here: the sink takes
-    /// `Bytes`, copies once into its own write buffer and drops it, and a pooled
-    /// frame goes back to its free list on that drop.
-    async fn feed(&mut self, frame: Bytes) -> bool {
-        let message = if self.greeted {
-            Message::binary(frame)
-        } else {
-            // §2.1: the preface is the first bytes of the stream *inside* the
-            // first binary message, so that message carries it ahead of the
-            // first frame. One copy, once per carrier.
-            self.greeted = true;
-            let mut first = Vec::with_capacity(codec::PREFACE.len() + frame.len());
-            first.extend_from_slice(codec::PREFACE);
-            first.extend_from_slice(&frame);
-            Message::binary(first)
-        };
-        self.ws.feed(message).await.is_ok()
-    }
-
-    async fn flush(&mut self) -> bool {
-        self.ws.flush().await.is_ok()
-    }
-
-    /// §2.1: the preface is the first bytes of the stream, inside the first binary
-    /// message — and an `ERROR` before any `HELLO` is still the first one.
+    /// §2.1 and §8.3: a stream-0 frame goes on the carrier's control channel.
     pub async fn write(&mut self, frame: Vec<u8>) -> bool {
-        self.feed(Bytes::from(frame)).await && self.flush().await
+        self.link.write_control(Bytes::from(frame)).await && self.link.flush().await
+    }
+
+    /// §8.3: a stream-scoped frame goes on that stream's own channel, which is
+    /// the same WebSocket for a `ws` carrier and the stream's own WebTransport
+    /// stream for a `webtransport` one.
+    pub async fn write_ctl(&mut self, id: u32, bytes: Bytes) -> bool {
+        self.link.write_ctl(id, bytes).await && self.link.flush().await
+    }
+
+    /// A client-opened WebTransport stream: adopt it when it is one of this
+    /// carrier's own, or leave it parked until its `CONNECT` arrives (§8.3).
+    fn on_bind(&mut self, id: u32) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        match session.lookup(self.id, id) {
+            crate::session::Lookup::Pinned(_) => {
+                self.link.attach(id);
+            }
+            crate::session::Lookup::Misbound => self.link.forget_stream(id),
+            crate::session::Lookup::Missing => {}
+        }
     }
 
     async fn fail(&mut self, code: u16, reason: &str) {
         self.write(codec::error(code, reason)).await;
-        let _ = self.ws.close(None).await;
     }
 
-    fn cleanup(&mut self) {
+    async fn close(&mut self) {
         if let Some(session) = self.session.take() {
             self.sessions.detach(&session, self.id);
         }
+        self.link.close().await;
     }
 
     pub fn limits(&self) -> &Limits {

@@ -3,7 +3,7 @@
 
 use std::sync::atomic::Ordering;
 
-use tokio_tungstenite::tungstenite::{Bytes, Message};
+use tokio_tungstenite::tungstenite::Bytes;
 use wtp::code::*;
 use wtp::frame::{self as wf, FIN_FLAG};
 use wtp::wire::VERSION_V2;
@@ -13,6 +13,14 @@ use crate::address;
 use crate::codec;
 use crate::forward::{self, Target};
 use crate::session::{CarrierMsg, Lookup, OpenFailure, OpenStream, StreamCtl};
+
+/// The `WINDOW` frames one `DATA` arrival owes: one on the stream's channel for
+/// the stream's credit, and one on the control channel for stream 0's (§8.3).
+#[derive(Default)]
+struct Grants {
+    stream: Option<Vec<u8>>,
+    session: Option<Vec<u8>>,
+}
 
 /// §9.3: the ceiling both ledgers share.
 const WINDOW_CEILING: u64 = 0x7fff_ffff;
@@ -26,25 +34,58 @@ fn parent_of(req: &wtp::wire::connect::Connect) -> Option<u32> {
         .map(|(id, _)| id)
 }
 
+/// The frames that belong on a stream's own channel rather than the control
+/// channel (§3.5.1). A control frame that arrives on a per-stream stream is a
+/// stream fault, not a carrier one.
+fn stream_scoped(kind: u8) -> bool {
+    !matches!(
+        kind,
+        wf::HELLO
+            | wf::CONNECT
+            | wf::PING
+            | wf::PONG
+            | wf::GOAWAY
+            | wf::ERROR
+            | wf::RESOLVE
+            | wf::RESOLVED
+            | wf::RESUME
+            | wf::RESUMED
+    )
+}
+
 impl Conn {
-    pub async fn on_message(&mut self, message: Message) -> Result<(), Fatal> {
-        let bytes: Bytes = match message {
-            Message::Binary(bytes) => bytes,
-            Message::Close(_) => return Ok(()),
-            Message::Ping(_) | Message::Pong(_) => return Ok(()),
-            _ => return Err(Fatal::new(PROTOCOL_VIOLATION, "text frame")),
-        };
-        // Decoded straight out of the message the carrier read: no copy of the
-        // message and no copy per frame, only the one copy a `DATA` payload
-        // needs to own itself.
-        let frames = codec::decode_message(&bytes, self.cfg.max_frame)?;
+    /// Frames from one WTP stream's own WebTransport stream: that stream's data
+    /// and stream-scoped frames, and nothing else (§3.5.1).
+    pub async fn on_stream_frames(&mut self, id: u32, bytes: &[u8]) -> Result<(), Fatal> {
+        let frames = codec::decode_message(bytes, self.cfg.max_frame)?;
         for frame in frames {
+            if frame.stream != id || !stream_scoped(frame.kind) {
+                self.refuse_stream(id, "frame on the wrong WebTransport stream")
+                    .await;
+                return Ok(());
+            }
             self.on_frame(frame).await?;
         }
         Ok(())
     }
 
-    async fn on_frame(&mut self, f: codec::Frame<'_>) -> Result<(), Fatal> {
+    /// A frame that cannot be honoured for one stream: `RESET`, then the stream
+    /// is over. The carrier and every other stream survive (§8.3).
+    async fn refuse_stream(&mut self, id: u32, reason: &str) {
+        self.sched.close(id);
+        self.refuse(id, PROTOCOL_VIOLATION, reason).await;
+    }
+
+    /// Refuses one stream and ends it, wherever its own channel is (§8.3). The
+    /// `RESET` is delivered even when the client's WebTransport stream for it has
+    /// not arrived yet, because a refusal routinely beats it there.
+    async fn refuse(&mut self, id: u32, code: u16, reason: &str) {
+        let reset = Bytes::from(codec::reset(id, code, reason));
+        self.write_ctl(id, reset).await;
+        self.link.retire(id);
+    }
+
+    pub(crate) async fn on_frame(&mut self, f: codec::Frame<'_>) -> Result<(), Fatal> {
         let v2 = self.version >= VERSION_V2;
         match f.kind {
             wf::CONNECT => self.on_connect(f).await,
@@ -77,8 +118,11 @@ impl Conn {
                 } else {
                     "v1 has no datagrams"
                 };
-                self.write(codec::reset(f.stream, BLOCKED_BY_POLICY, reason))
-                    .await;
+                self.write_ctl(
+                    f.stream,
+                    Bytes::from(codec::reset(f.stream, BLOCKED_BY_POLICY, reason)),
+                )
+                .await;
                 Ok(())
             }
             wf::RESUME => {
@@ -110,7 +154,7 @@ impl Conn {
             Ok(opened) => opened,
             Err(OpenFailure::Fault(err)) => return Err(Fatal::from(err)),
             Err(OpenFailure::Refused(code, reason)) => {
-                self.write(codec::reset(id, code, reason)).await;
+                self.refuse(id, code, reason).await;
                 return Ok(());
             }
         };
@@ -123,14 +167,13 @@ impl Conn {
             } else {
                 "no datagram support"
             };
-            self.write(codec::reset(id, BLOCKED_BY_POLICY, why)).await;
+            self.refuse(id, BLOCKED_BY_POLICY, why).await;
             return Ok(());
         }
         if !self.cfg.port_allowed(req.port) {
             session.end_stream(id);
             let reason = format!("port {}", req.port);
-            self.write(codec::reset(id, BLOCKED_BY_POLICY, &reason))
-                .await;
+            self.refuse(id, BLOCKED_BY_POLICY, &reason).await;
             return Ok(());
         }
 
@@ -141,8 +184,7 @@ impl Conn {
                 Some(ip) => Target::Literal(ip),
                 None => {
                     session.end_stream(id);
-                    self.write(codec::reset(id, PROTOCOL_VIOLATION, "ip option width"))
-                        .await;
+                    self.refuse(id, PROTOCOL_VIOLATION, "ip option width").await;
                     return Ok(());
                 }
             },
@@ -152,8 +194,7 @@ impl Conn {
             if let Target::Literal(ip) = &target {
                 if let Some(reason) = address::block_reason_ip(*ip) {
                     session.end_stream(id);
-                    self.write(codec::reset(id, BLOCKED_BY_POLICY, reason))
-                        .await;
+                    self.refuse(id, BLOCKED_BY_POLICY, reason).await;
                     return Ok(());
                 }
             }
@@ -162,6 +203,9 @@ impl Conn {
         // The scheduler owns which stream is served when (§3.5): the weight and
         // parent the CONNECT carried are read here, and the provisional pacing
         // group is the destination as asked for until the dial settles it.
+        // The client's own WebTransport stream for this id may arrive at any
+        // point, so a stream opened here is adopted now if it is already parked.
+        self.link.attach(id);
         self.sched.open(
             id,
             req.weight(),
@@ -189,14 +233,14 @@ impl Conn {
         let session = self.session.clone().expect("attached");
         let slot = match session.lookup(self.id, f.stream) {
             Lookup::Missing => {
-                let frame = codec::reset(f.stream, INVALID_STREAM, "unknown stream");
-                self.write(frame).await;
+                self.refuse(f.stream, INVALID_STREAM, "unknown stream")
+                    .await;
                 return Ok(());
             }
             Lookup::Misbound => {
                 session.end_stream(f.stream);
-                let frame = codec::reset(f.stream, PROTOCOL_VIOLATION, "wrong carrier");
-                self.write(frame).await;
+                self.refuse(f.stream, PROTOCOL_VIOLATION, "wrong carrier")
+                    .await;
                 return Ok(());
             }
             Lookup::Pinned(slot) => slot,
@@ -213,8 +257,11 @@ impl Conn {
                 "retry-after=60 session quota exceeded",
             ));
         }
-        for grant in grants {
+        if let Some(grant) = grants.session {
             self.write(grant).await;
+        }
+        if let Some(grant) = grants.stream {
+            self.write_ctl(f.stream, Bytes::from(grant)).await;
         }
         let mut payload = self.frames.take();
         payload.extend_from_slice(f.payload);
@@ -229,15 +276,17 @@ impl Conn {
     }
 
     /// Charges one `DATA` arrival to both ledgers and returns the `WINDOW` frames
-    /// due. A half-consumed ledger is refilled: half of what is *left*, never half
-    /// of everything ever granted (draft 01 §7, `docs/guide/testing.md`).
+    /// due: one for the stream and one for stream 0, because in v2 they travel on
+    /// different channels (§8.3). A half-consumed ledger is refilled: half of what
+    /// is *left*, never half of everything ever granted (draft 01 §7,
+    /// `docs/guide/testing.md`).
     fn charge(
         &self,
         id: u32,
         slot: &crate::session::StreamSlot,
         len: u32,
-    ) -> Result<Vec<Vec<u8>>, Fatal> {
-        let mut windows = Vec::new();
+    ) -> Result<Grants, Fatal> {
+        let mut grants = Grants::default();
         {
             let mut ledger = slot.recv.lock().expect("ledger");
             if len > ledger.remaining {
@@ -249,7 +298,7 @@ impl Conn {
             if ledger.consumed >= half {
                 ledger.remaining += ledger.consumed;
                 let increment = std::mem::take(&mut ledger.consumed);
-                windows.push(codec::window(id, increment));
+                grants.stream = Some(codec::window(id, increment));
             }
         }
         {
@@ -263,10 +312,10 @@ impl Conn {
             if ledger.consumed >= half {
                 ledger.remaining += ledger.consumed;
                 let increment = std::mem::take(&mut ledger.consumed);
-                windows.push(codec::window(0, increment));
+                grants.session = Some(codec::window(0, increment));
             }
         }
-        Ok(windows)
+        Ok(grants)
     }
 
     async fn on_window(&mut self, f: codec::Frame<'_>) -> Result<(), Fatal> {
@@ -286,11 +335,18 @@ impl Conn {
         }
         let session = self.session.clone().expect("attached");
         match session.lookup(self.id, f.stream) {
-            Lookup::Missing => Ok(()),
+            // The origin side has finished and the stream left the session, but
+            // the scheduler may still hold its last bytes: the credit for them
+            // is still the client's to give.
+            Lookup::Missing => {
+                self.sched.grant(f.stream, increment);
+                self.pump().await;
+                Ok(())
+            }
             Lookup::Misbound => {
                 session.end_stream(f.stream);
-                let frame = codec::reset(f.stream, PROTOCOL_VIOLATION, "wrong carrier");
-                self.write(frame).await;
+                self.refuse(f.stream, PROTOCOL_VIOLATION, "wrong carrier")
+                    .await;
                 Ok(())
             }
             Lookup::Pinned(slot) => {
@@ -307,8 +363,7 @@ impl Conn {
             Lookup::Missing => Ok(()),
             Lookup::Misbound => {
                 session.end_stream(id);
-                let frame = codec::reset(id, PROTOCOL_VIOLATION, "wrong carrier");
-                self.write(frame).await;
+                self.refuse(id, PROTOCOL_VIOLATION, "wrong carrier").await;
                 Ok(())
             }
             Lookup::Pinned(slot) => {
@@ -329,8 +384,8 @@ impl Conn {
             Lookup::Missing => Ok(()),
             Lookup::Misbound => {
                 session.end_stream(f.stream);
-                let frame = codec::reset(f.stream, PROTOCOL_VIOLATION, "wrong carrier");
-                self.write(frame).await;
+                self.refuse(f.stream, PROTOCOL_VIOLATION, "wrong carrier")
+                    .await;
                 Ok(())
             }
             Lookup::Pinned(slot) => {
@@ -340,6 +395,7 @@ impl Conn {
                 self.sched.close(f.stream);
                 let _ = slot.ctl.send(StreamCtl::Reset).await;
                 session.end_stream(f.stream);
+                self.link.finish_stream(f.stream);
                 Ok(())
             }
         }

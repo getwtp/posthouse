@@ -40,11 +40,23 @@ pub fn offer_encoding(version: u16, session_empty: bool) -> Encoding {
 /// `stream-resume` is deliberately absent: `RESUME`/`RESUMED` are not
 /// implemented, so advertising it would promise a stream survives a carrier
 /// change and then drop it.
-pub fn server_caps(version: u16, priority: bool) -> Vec<Cap> {
+///
+/// `webtransport` repeats `carrier` with value 3 and only when this build is
+/// serving one and the selected version has carriers at all (§3.5.1): a v1 peer
+/// sees no WebTransport, and a relay without the endpoint never claims it.
+/// Value 4 is never advertised, because `DATAGRAM` needs A3's UDP associations.
+pub fn server_caps(version: u16, priority: bool, webtransport: bool) -> Vec<Cap> {
     let mut out = vec![
         Cap::new(caps::CARRIER, false, &[caps::CARRIER_WS]),
         Cap::new(caps::RESOLVE, false, &[]),
     ];
+    if webtransport && version >= VERSION_V2 {
+        out.push(Cap::new(
+            caps::CARRIER,
+            false,
+            &[caps::CARRIER_WEBTRANSPORT],
+        ));
+    }
     // §3.5: `priority = 1` means `weight` and `parent` are scheduled by, so only
     // a relay that has a scheduler advertises it.
     if priority {

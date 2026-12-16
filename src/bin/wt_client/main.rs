@@ -1,0 +1,296 @@
+//! `relayd-wt-client`: the WebTransport client for A2's gate.
+//!
+//! There is no browser carrier yet — that is the next thread — so the evidence
+//! that the relay serves WebTransport is a Rust client written here. It
+//! transfers a deterministic payload through an echo origin over a WebTransport
+//! carrier, can stall one stream's reads on purpose, and can be told to offer
+//! the wrong thing so the refusal path is exercised on the real wire.
+//!
+//! ```sh
+//! relayd-wt-client --url=https://127.0.0.1:4433 --cert-hash=a0:… --host=127.0.0.1 \
+//!     --port=9000 --bytes=1048576 --streams=4 [--stall=4] [--omit-carrier] [--version=1]
+//! ```
+
+mod carrier;
+mod proto;
+
+use std::time::{Duration, Instant};
+
+use wtransport::tls::{Sha256Digest, Sha256DigestFmt};
+
+use carrier::{Carrier, Inbound};
+use proto::{Capability, Client, Offer};
+
+fn flag(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .find_map(|a| a.strip_prefix(&format!("--{name}=")).map(str::to_string))
+}
+
+fn has(args: &[String], name: &str) -> bool {
+    args.iter().any(|a| a == &format!("--{name}"))
+}
+
+/// §3.5.1: a per-stream stream carries that stream's frames and no other's, so a
+/// frame naming a different stream is the relay misrouting.
+fn same_stream(id: u32, bytes: &[u8]) {
+    let mut offset = 0usize;
+    while let Some((frame, used)) =
+        wtp::frame::parse_frame(&bytes[offset..], 65_536).expect("frames")
+    {
+        assert_eq!(
+            frame.stream, id,
+            "a WebTransport stream carried another WTP stream's frame"
+        );
+        offset += used;
+    }
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    let digits: Vec<u8> = text
+        .bytes()
+        .filter(|byte| byte.is_ascii_hexdigit())
+        .collect();
+    digits
+        .chunks(2)
+        .filter_map(|pair| {
+            let hi = char::from(*pair.first()?);
+            let lo = char::from(*pair.get(1)?);
+            u8::from_str_radix(&format!("{hi}{lo}"), 16).ok()
+        })
+        .collect()
+}
+
+fn pattern() -> Vec<u8> {
+    (0..proto::CHUNK)
+        .map(|i| (i.wrapping_mul(131).wrapping_add(7) & 0xff) as u8)
+        .collect()
+}
+
+/// §3.5's registry as the relay advertised it, in one readable line.
+fn caps_text(caps: &[Capability]) -> String {
+    caps.iter()
+        .map(|cap| match cap.id {
+            proto::CAP_CARRIER if cap.value.len() == 1 => format!("carrier={}", cap.value[0]),
+            proto::CAP_CARRIER => "carrier".to_string(),
+            proto::CAP_RESOLVE => "resolve".to_string(),
+            proto::CAP_PRIORITY if cap.value.len() == 1 => format!("priority={}", cap.value[0]),
+            proto::CAP_SESSION_RESUME => "session-resume".to_string(),
+            proto::CAP_STREAM_RESUME => "stream-resume".to_string(),
+            id => format!("cap={id}"),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let url = flag(&args, "url").expect("--url=https://host:port");
+    let digest_text = flag(&args, "cert-hash").expect("--cert-hash=aa:bb:…");
+    let digest = Sha256Digest::from_str_fmt(&digest_text, Sha256DigestFmt::DottedHex)
+        .expect("--cert-hash must be the relay's printed digest");
+    let host = flag(&args, "host").unwrap_or_else(|| "127.0.0.1".into());
+    let port: u16 = flag(&args, "port")
+        .and_then(|v| v.parse().ok())
+        .expect("--port=N");
+    let bytes: usize = flag(&args, "bytes")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(262_144);
+    let streams: usize = flag(&args, "streams")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let stall: Option<usize> = flag(&args, "stall").and_then(|v| v.parse().ok());
+    let expect: Option<u16> = flag(&args, "expect-version").and_then(|v| v.parse().ok());
+    let timeout: u64 = flag(&args, "timeout-ms")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60_000);
+    let version: u16 = flag(&args, "version")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2);
+
+    // §8.4: a carrier attaching to a session presents the token the previous
+    // `HELLO` issued, and such a `HELLO` is version-2 encoded because the
+    // version is already settled (§3.4).
+    let session = flag(&args, "session")
+        .map(|hex| unhex(&hex))
+        .unwrap_or_default();
+    let offer = Offer {
+        version,
+        carriers: if has(&args, "omit-carrier") {
+            Vec::new()
+        } else {
+            vec![proto::CARRIER_WEBTRANSPORT]
+        },
+        v2_caps: !session.is_empty(),
+        session,
+    };
+    let first: u32 = flag(&args, "start-id")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let mut client = Client::with_first_stream(offer, first).expect("offer");
+    let mut link = Carrier::connect(&url, digest).await.expect("webtransport");
+    link.send(client.take()).await.expect("hello");
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(timeout);
+    while !client.ready && client.error.is_none() {
+        if Instant::now() > deadline {
+            panic!("handshake timed out");
+        }
+        let gone = link.closure();
+        tokio::pin!(gone);
+        let event = tokio::select! {
+            event = link.recv() => event,
+            () = &mut gone => None,
+        };
+        match event {
+            Some(Inbound::Control(bytes)) => client.on_bytes(&bytes).expect("on_bytes"),
+            Some(Inbound::Stream(id, bytes)) => {
+                same_stream(id, &bytes);
+                client.on_bytes(&bytes).expect("on_bytes")
+            }
+            None => break,
+        }
+        link.send(client.take()).await.expect("handshake frames");
+    }
+    if let Some((code, reason)) = &client.error {
+        println!("wt-client refused code={code:#06x} reason={reason}");
+        link.close().await;
+        return;
+    }
+    assert!(client.ready, "no HELLO from the relay");
+    if let Some(want) = expect {
+        assert_eq!(client.version, want, "negotiated version");
+    }
+    println!(
+        "wt-client hello version={} caps={}",
+        client.version,
+        caps_text(&client.caps)
+    );
+
+    let mut ids = Vec::new();
+    for index in 0..streams {
+        let id = client.open(&host, port).expect("open");
+        if stall == Some(index + 1) {
+            link.stall(id);
+        }
+        ids.push(id);
+    }
+    link.send(client.take()).await.expect("connects");
+
+    let payload = pattern();
+    let mut sent = vec![0usize; streams];
+    let mut finished = vec![false; streams];
+    let stalled = stall.unwrap_or(usize::MAX);
+    let mut buf = vec![0u8; 32 * 1024];
+
+    loop {
+        if Instant::now() > deadline {
+            break;
+        }
+        let mut progress = false;
+
+        // Read every stream but the stalled one. The stalled stream's own
+        // WebTransport stream is never read, so its writer at the relay parks
+        // and its WTP credit runs out, while its neighbours carry on.
+        for (index, id) in ids.iter().enumerate() {
+            let id = *id;
+            if index + 1 == stalled {
+                continue;
+            }
+            loop {
+                let base = client.stream(id).map(|s| s.1).unwrap_or(0);
+                let n = client.read(id, &mut buf);
+                if n == 0 {
+                    break;
+                }
+                let mut done = 0usize;
+                while done < n {
+                    let at = (base + done) % payload.len();
+                    let take = (payload.len() - at).min(n - done);
+                    assert_eq!(
+                        &buf[done..done + take],
+                        &payload[at..at + take],
+                        "stream {id} differs at {}",
+                        base + done
+                    );
+                    done += take;
+                }
+                progress = true;
+            }
+        }
+
+        for (index, id) in ids.iter().enumerate() {
+            let id = *id;
+            if finished[index] {
+                continue;
+            }
+            while sent[index] < bytes {
+                let at = sent[index] % payload.len();
+                let take = (payload.len() - at).min(bytes - sent[index]);
+                let n = client.write(id, &payload[at..at + take]).expect("write");
+                if n == 0 {
+                    break;
+                }
+                sent[index] += n;
+                progress = true;
+            }
+            if sent[index] >= bytes {
+                client.fin(id).expect("fin");
+                finished[index] = true;
+            }
+        }
+
+        link.send(client.take()).await.expect("frames");
+
+        let complete = (0..streams)
+            .filter(|i| *i + 1 != stalled)
+            .all(|i| client.stream(ids[i]).map(|s| s.1).unwrap_or(0) >= bytes);
+        if complete {
+            break;
+        }
+        if !progress {
+            let gone = link.closure();
+            tokio::pin!(gone);
+            let event = tokio::select! {
+                event = tokio::time::timeout(Duration::from_millis(200), link.recv()) => event,
+                () = &mut gone => Ok(None),
+            };
+            match event {
+                Ok(Some(Inbound::Control(bytes))) => client.on_bytes(&bytes).expect("on_bytes"),
+                Ok(Some(Inbound::Stream(id, bytes))) => {
+                    same_stream(id, &bytes);
+                    client.on_bytes(&bytes).expect("on_bytes")
+                }
+                Ok(None) => break,
+                Err(_) => {}
+            }
+        }
+    }
+
+    let mut report = Vec::new();
+    let mut total = 0usize;
+    for id in &ids {
+        let Some((sent, received, _, reset)) = client.stream(*id) else {
+            continue;
+        };
+        total += received;
+        let note = match reset {
+            Some(code) => format!("/reset={code:#06x}"),
+            None => String::new(),
+        };
+        report.push(format!("{id}:{received}/{sent}{note}"));
+    }
+    println!(
+        "wt-client ok version={} streams={} bytes={} ms={} per-stream={} stalled={}",
+        client.version,
+        streams,
+        total,
+        started.elapsed().as_millis(),
+        report.join(","),
+        stall
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "none".into())
+    );
+    link.close().await;
+}

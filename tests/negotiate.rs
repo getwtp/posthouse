@@ -30,14 +30,14 @@ fn a_version_offering_hello_is_always_v1_encoded() {
 
 #[test]
 fn the_server_advertises_ws_and_the_capabilities_it_actually_serves() {
-    let v1 = server_caps(1, true);
+    let v1 = server_caps(1, true, true);
     assert!(v1
         .iter()
         .any(|c| c.id == CARRIER && c.value == [CARRIER_WS]));
     assert!(v1.iter().any(|c| c.id == RESOLVE));
     assert!(!v1.iter().any(|c| c.id == SESSION_RESUME));
 
-    let v2 = server_caps(VERSION_V2, true);
+    let v2 = server_caps(VERSION_V2, true, false);
     assert!(v2.iter().any(|c| c.id == SESSION_RESUME));
     // `stream-resume` is never advertised: RESUME/RESUMED are not implemented.
     assert!(!v2.iter().any(|c| c.id == wtp::wire::caps::STREAM_RESUME));
@@ -49,9 +49,25 @@ fn the_server_advertises_ws_and_the_capabilities_it_actually_serves() {
     assert!(v2.iter().any(|c| c.id == PRIORITY && c.value == [1]));
     assert!(v1.iter().any(|c| c.id == PRIORITY && c.value == [1]));
     // A relay told not to schedule says so instead of claiming it does.
-    assert!(!server_caps(VERSION_V2, false)
+    assert!(!server_caps(VERSION_V2, false, false)
         .iter()
         .any(|c| c.id == PRIORITY));
+}
+
+/// §3.5.1: a v1 peer sees no WebTransport, and a relay serving one says so on
+/// every v2 carrier — the same union, because `carrier` is session-scoped.
+#[test]
+fn webtransport_is_offered_to_v2_peers_only_and_only_when_served() {
+    let webtransport = |caps: &[Cap]| {
+        caps.iter()
+            .any(|c| c.id == CARRIER && c.value == [wtp::wire::caps::CARRIER_WEBTRANSPORT])
+    };
+    // A v1 peer is offered ws and nothing else, whatever this relay serves.
+    assert!(!webtransport(&server_caps(1, true, true)));
+    assert!(!webtransport(&server_caps(1, false, true)));
+    // A v2 peer is offered it only when the endpoint is up.
+    assert!(webtransport(&server_caps(VERSION_V2, true, true)));
+    assert!(!webtransport(&server_caps(VERSION_V2, true, false)));
 }
 
 #[test]

@@ -191,6 +191,7 @@ impl Session {
         slot: CarrierSlot,
         version: u16,
         caps: &[Cap],
+        kind: u8,
     ) -> Result<(), Error> {
         let mut inner = self.inner.lock().expect("session");
         if version != inner.version {
@@ -206,10 +207,17 @@ impl Session {
             ));
         }
         if inner.version >= VERSION_V2 {
-            if !advertised_carriers(caps).contains(&1) {
+            // §3.5.1: the carrier a `HELLO` arrives on must be one its sender
+            // advertises. Refusing here fails this carrier's handshake alone.
+            if !advertised_carriers(caps).contains(&kind) {
                 return Err(Error::new(
                     code::PROTOCOL_VIOLATION,
-                    "ws is not in the offered carriers",
+                    match kind {
+                        wtp::wire::caps::CARRIER_WEBTRANSPORT => {
+                            "webtransport is not in the offered carriers"
+                        }
+                        _ => "ws is not in the offered carriers",
+                    },
                 ));
             }
             let key = session_caps_key(caps);
@@ -372,6 +380,7 @@ impl Sessions {
     /// answered normally and a fresh session starts in its place. The token is
     /// only spent by a join that succeeds, so a carrier refused for its
     /// capabilities leaves the chain the client holds intact.
+    #[allow(clippy::too_many_arguments)]
     pub fn attach(
         &self,
         token: &[u8],
@@ -380,6 +389,7 @@ impl Sessions {
         carrier: CarrierId,
         slot: CarrierSlot,
         ip: IpAddr,
+        kind: u8,
     ) -> Result<Arc<Session>, Error> {
         let mut table = self.table.lock().expect("sessions");
         let existing = if version >= VERSION_V2 && token.len() == 16 {
@@ -390,7 +400,7 @@ impl Sessions {
         };
         match existing {
             Some(session) if !session.is_closed() => {
-                session.join(carrier, slot, version, caps)?;
+                session.join(carrier, slot, version, caps, kind)?;
                 self.rotate(&mut table, &session);
                 Ok(session)
             }
@@ -404,7 +414,7 @@ impl Sessions {
                 let id = table.next_id;
                 table.next_id += 1;
                 let session = Arc::new(Session::new(id, ip, version, self.cfg.clone()));
-                session.join(carrier, slot, version, caps)?;
+                session.join(carrier, slot, version, caps, kind)?;
                 table.sessions.insert(id, session.clone());
                 if version >= VERSION_V2 {
                     self.rotate(&mut table, &session);

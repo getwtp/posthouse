@@ -172,6 +172,15 @@ impl Scheduler {
         true
     }
 
+    /// Grants credit to a stream the session has already forgotten: a stream
+    /// that has sent its last byte is out of the session table, but its bytes
+    /// are still queued here, and the client's `WINDOW` for them is still owed.
+    pub fn grant(&mut self, id: u32, bytes: u32) {
+        if let Some(stream) = self.streams.get(&id) {
+            stream.window.grant(bytes);
+        }
+    }
+
     /// Moves a stream to the pacing group its socket settled on: the resolved
     /// `(address, port)`, not the name the client asked for.
     pub fn rebind(&mut self, id: u32, dest: String) {
@@ -224,8 +233,19 @@ impl Scheduler {
     }
 
     /// The next thing to write, or `None` when nothing can be served now: every
-    /// queue is empty, or the credit on one of the ledgers is spent.
-    pub fn next(&mut self, carrier_window: &Window, max_frame: u32) -> Option<Emit> {
+    /// queue is empty, or the credit on one of the ledgers is spent, or no stream
+    /// with bytes has anywhere to put them.
+    ///
+    /// `ready` says whether a stream's channel can take a frame right now. On a
+    /// carrier with one channel per stream that is the difference between a
+    /// stalled stream and a stalled carrier: an unready stream is passed over
+    /// without spending its share, so its neighbours keep theirs (§3.5.1).
+    pub fn next(
+        &mut self,
+        carrier_window: &Window,
+        max_frame: u32,
+        ready: &dyn Fn(u32) -> bool,
+    ) -> Option<Emit> {
         if carrier_window.available() == 0 {
             return None;
         }
@@ -236,21 +256,21 @@ impl Scheduler {
                     .get(&id)
                     .map(|stream| stream.deficit > 0)
                     .unwrap_or(false);
-                if spending && self.servable(id) {
+                if spending && self.servable(id) && ready(id) {
                     if let Some(emit) = self.serve(id, carrier_window, max_frame) {
                         return Some(emit);
                     }
                 }
                 self.current = None;
             }
-            let id = self.turn()?;
+            let id = self.turn(ready)?;
             self.current = Some(id);
         }
     }
 
     /// One turn of the rotation: the next stream in it whose turn starts now,
     /// with its weight's worth of service added to its deficit.
-    fn turn(&mut self) -> Option<u32> {
+    fn turn(&mut self, ready: &dyn Fn(u32) -> bool) -> Option<u32> {
         for _ in 0..self.ring.len() {
             let key = self.ring.get(self.cursor)?.clone();
             self.cursor = (self.cursor + 1) % self.ring.len().max(1);
@@ -258,7 +278,7 @@ impl Scheduler {
                 continue;
             };
             for id in candidates {
-                if !self.servable(id) {
+                if !self.servable(id) || !ready(id) {
                     continue;
                 }
                 let Some(stream) = self.streams.get_mut(&id) else {
@@ -354,12 +374,13 @@ impl Scheduler {
     }
 
     /// One `Fin` whose bytes have all been written, in rotation order so a busy
-    /// stream cannot starve another's end of stream.
-    pub fn take_fin(&mut self) -> Option<u32> {
+    /// stream cannot starve another's end of stream. A stream whose channel
+    /// cannot take it now keeps its place in the queue.
+    pub fn take_fin(&mut self, ready: &dyn Fn(u32) -> bool) -> Option<u32> {
         let id = self
             .streams
             .values()
-            .find(|s| matches!(s.queue.front(), Some(Item::Fin)))
+            .find(|s| matches!(s.queue.front(), Some(Item::Fin)) && ready(s.id))
             .map(|s| s.id)?;
         let stream = self.streams.get_mut(&id)?;
         stream.queue.pop_front();
@@ -401,6 +422,12 @@ mod tests {
         sched.push(id, Item::Data(Bytes::from(vec![7u8; len])));
     }
 
+    /// A carrier with one channel for every stream always has somewhere to put
+    /// the next frame.
+    fn always(_id: u32) -> bool {
+        true
+    }
+
     /// Service follows weight: the totals have the ratio, not the intent.
     #[test]
     fn service_follows_weight() {
@@ -411,7 +438,7 @@ mod tests {
         }
         let mut served = HashMap::new();
         for _ in 0..400 {
-            if let Some(Emit::Data(id, bytes)) = sched.next(&window, 64) {
+            if let Some(Emit::Data(id, bytes)) = sched.next(&window, 64, &always) {
                 *served.entry(id).or_insert(0usize) += bytes.len();
             }
         }
@@ -429,13 +456,13 @@ mod tests {
         let (mut sched, window) = sched_with(&[(1, 16, None), (2, 255, Some(1))]);
         push(&mut sched, 2, 64);
         push(&mut sched, 1, 64);
-        match sched.next(&window, 64) {
+        match sched.next(&window, 64, &always) {
             Some(Emit::Data(id, _)) => assert_eq!(id, 1, "the parent goes first"),
             other => panic!("expected the parent's bytes, got {other:?}"),
         }
         let mut child = false;
         for _ in 0..4 {
-            if let Some(Emit::Data(id, _)) = sched.next(&window, 64) {
+            if let Some(Emit::Data(id, _)) = sched.next(&window, 64, &always) {
                 child |= id == 2;
             }
         }
@@ -474,7 +501,7 @@ mod tests {
         let mut served_a = 0;
         let mut served_b = 0;
         for _ in 0..200 {
-            match sched.next(&window, 64) {
+            match sched.next(&window, 64, &always) {
                 Some(Emit::Data(1, _)) => served_a += 1,
                 Some(Emit::Data(_, _)) => served_b += 1,
                 _ => {}
@@ -487,6 +514,65 @@ mod tests {
             served_a * 2 >= served_b,
             "one stream to A got {served_a} frames, eight streams to B got {served_b}"
         );
+    }
+
+    /// A stream with nowhere to put its bytes right now is passed over without
+    /// spending its share, so its neighbours keep being served: one stalled
+    /// stream, not a stalled carrier (§3.5.1).
+    #[test]
+    fn a_stream_that_cannot_be_written_does_not_hold_up_its_neighbours() {
+        let (mut sched, window) = sched_with(&[(1, 16, None), (2, 16, None)]);
+        push(&mut sched, 1, 64);
+        push(&mut sched, 2, 64);
+        let stalled = |id: u32| id != 1;
+        let mut served_one = 0;
+        let mut served_two = 0;
+        for _ in 0..64 {
+            push(&mut sched, 2, 64);
+            match sched.next(&window, 64, &stalled) {
+                Some(Emit::Data(1, _)) => served_one += 1,
+                Some(Emit::Data(2, _)) => served_two += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(served_one, 0, "a stalled stream is never served");
+        assert!(served_two > 0, "its neighbour still is");
+    }
+
+    /// Credit that arrives after the session has forgotten a stream still counts:
+    /// the origin side has ended, the carrier still holds the bytes, and the
+    /// client's `WINDOW` is the only thing that releases them.
+    #[test]
+    fn late_credit_releases_bytes_the_session_no_longer_knows_about() {
+        let mut sched = Scheduler::new();
+        let carrier = Arc::new(Window::new(1 << 20));
+        let stream = Arc::new(Window::new(16_384));
+        sched.open(
+            1,
+            16,
+            None,
+            "127.0.0.1:443".to_string(),
+            stream.clone(),
+            Gate::new(),
+        );
+        push(&mut sched, 1, 32_768);
+
+        let mut served = 0;
+        while let Some(Emit::Data(_, bytes)) = sched.next(&carrier, 16_384, &always) {
+            served += bytes.len();
+        }
+        assert_eq!(served, 16_384, "only the granted window is served");
+
+        sched.grant(1, 16_384);
+        let mut more = 0;
+        while let Some(Emit::Data(_, bytes)) = sched.next(&carrier, 16_384, &always) {
+            more += bytes.len();
+        }
+        assert_eq!(more, 16_384, "the late grant releases the rest");
+
+        sched.close(1);
+        sched.grant(1, 16_384);
+        assert!(!sched.is_open(1), "a released stream takes no more credit");
     }
 
     /// A queue is bounded: the producer parks rather than growing it.

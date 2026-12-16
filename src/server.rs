@@ -1,9 +1,14 @@
 //! The listener: one TCP socket per carrier, a WebSocket upgrade that requires
 //! the `wayfarer-transport` subprotocol, and the per-IP carrier cap the Node
 //! relay enforces before it upgrades anything.
+//!
+//! Both carriers share one [`Shared`] — the policy, the session table, the
+//! per-address cap and the carrier id sequence — because a session may hold a
+//! WebSocket carrier and a WebTransport carrier at once (§8.1).
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::io::AsyncWriteExt;
@@ -12,19 +17,20 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 
+use crate::carrier::link::{Link, WsLink};
 use crate::carrier::{CarrierChannel, Conn};
 use crate::config::{Config, CARRIER_QUEUE};
 use crate::pool::Pool;
-use crate::session::Sessions;
+use crate::session::{CarrierSlot, Sessions};
 
-pub struct Server {
-    cfg: Arc<Config>,
-    sessions: Arc<Sessions>,
+pub struct Shared {
+    pub cfg: Arc<Config>,
+    pub sessions: Arc<Sessions>,
     carriers: Mutex<HashMap<IpAddr, usize>>,
-    next_carrier: Mutex<u64>,
+    next_carrier: AtomicU64,
 }
 
-impl Server {
+impl Shared {
     pub fn new(cfg: Config) -> Arc<Self> {
         let cfg = Arc::new(cfg);
         let sessions = Sessions::new(cfg.clone());
@@ -32,38 +38,29 @@ impl Server {
             cfg,
             sessions,
             carriers: Mutex::new(HashMap::new()),
-            next_carrier: Mutex::new(1),
+            next_carrier: AtomicU64::new(1),
         })
     }
 
-    pub fn sessions(&self) -> &Arc<Sessions> {
-        &self.sessions
+    /// A carrier id for a new attachment, unique for this relay's lifetime.
+    pub fn carrier_id(&self) -> u64 {
+        self.next_carrier.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub async fn serve(self: Arc<Self>, listener: TcpListener) {
-        loop {
-            let Ok((socket, peer)) = listener.accept().await else {
-                continue;
-            };
-            let ip = peer.ip();
-            if self.over_cap(ip) {
-                reject_too_many(socket).await;
-                continue;
-            }
-            let server = Arc::clone(&self);
-            tokio::spawn(async move { server.handle(socket, ip).await });
-        }
-    }
-
-    fn over_cap(&self, ip: IpAddr) -> bool {
+    /// Takes one carrier slot for `ip`, or `None` when that address already
+    /// holds its cap. The [`Permit`] gives the slot back as it drops, whichever
+    /// way the carrier ended.
+    pub fn admit(self: &Arc<Self>, ip: IpAddr) -> Option<Permit> {
         let mut carriers = self.carriers.lock().expect("carriers");
         let count = carriers.entry(ip).or_insert(0);
         if *count >= self.cfg.max_connections_per_ip {
-            true
-        } else {
-            *count += 1;
-            false
+            return None;
         }
+        *count += 1;
+        Some(Permit {
+            shared: Arc::clone(self),
+            ip,
+        })
     }
 
     fn released(&self, ip: IpAddr) {
@@ -75,38 +72,62 @@ impl Server {
             }
         }
     }
+}
 
-    fn carrier_id(&self) -> u64 {
-        let mut next = self.next_carrier.lock().expect("carrier id");
-        let id = *next;
-        *next += 1;
-        id
+/// One address's carrier slot, held for as long as a carrier lives.
+pub struct Permit {
+    shared: Arc<Shared>,
+    ip: IpAddr,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.shared.released(self.ip);
     }
+}
 
-    async fn handle(self: Arc<Self>, socket: TcpStream, ip: IpAddr) {
-        let Ok(ws) = tokio_tungstenite::accept_hdr_async(socket, on_upgrade).await else {
-            self.released(ip);
-            return;
+pub async fn serve_ws(shared: Arc<Shared>, listener: TcpListener) {
+    loop {
+        let Ok((socket, peer)) = listener.accept().await else {
+            continue;
         };
-        let (tx, rx) = mpsc::channel(CARRIER_QUEUE);
-        let slot = crate::session::CarrierSlot::new(tx.clone());
-        let conn = Conn::new(
-            self.carrier_id(),
-            self.cfg.clone(),
-            self.sessions.clone(),
-            ip,
-            ws,
-            CarrierChannel {
-                rx,
-                tx,
-                last_stream: slot.last_stream,
-                streams: slot.streams,
-                frames: Pool::new(),
-            },
-        );
-        conn.run().await;
-        self.released(ip);
+        let ip = peer.ip();
+        let Some(permit) = shared.admit(ip) else {
+            reject_too_many(socket).await;
+            continue;
+        };
+        let shared = Arc::clone(&shared);
+        tokio::spawn(async move { handle_ws(shared, socket, ip, permit).await });
     }
+}
+
+async fn handle_ws(shared: Arc<Shared>, socket: TcpStream, ip: IpAddr, permit: Permit) {
+    let _permit = permit;
+    let Ok(ws) = tokio_tungstenite::accept_hdr_async(socket, on_upgrade).await else {
+        return;
+    };
+    run_carrier(shared, ip, Link::Ws(WsLink::new(ws))).await;
+}
+
+/// Builds one carrier and drives it to its end. Every transport ends up here.
+pub async fn run_carrier(shared: Arc<Shared>, ip: IpAddr, link: Link) {
+    let (tx, rx) = mpsc::channel(CARRIER_QUEUE);
+    let slot = CarrierSlot::new(tx.clone());
+    let conn = Conn::new(
+        shared.carrier_id(),
+        shared.cfg.clone(),
+        shared.sessions.clone(),
+        ip,
+        link,
+        CarrierChannel {
+            rx,
+            tx,
+            last_stream: slot.last_stream,
+            streams: slot.streams,
+            frames: Pool::new(),
+        },
+    );
+    conn.run().await;
 }
 
 /// The subprotocol the WTP WebSocket carrier speaks (draft 02 §3.5.1).

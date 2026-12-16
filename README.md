@@ -1,8 +1,8 @@
 # relayd — the Rust relay
 
 The production Wayfarer relay: a native server state machine over the `wtp` wire
-codec, one WebSocket carrier per connection, forwarding TCP streams for a client
-that has been negotiated and pinned.
+codec, forwarding TCP streams for a client that has been negotiated and pinned,
+over a WebSocket carrier and over a WebTransport one.
 
 The Node relay in [`relay/`](../relay) stays the readable reference for every
 frame and every vector. This crate is held to the same wire by construction: it
@@ -19,8 +19,12 @@ Serves, completely:
   capabilities that fail closed, session-scoped capability agreement across
   carriers, and the single-use rotating session token chain (draft 02 §2, §3,
   §8).
-- **One carrier type: `ws`** (capability value `1`) over a WebSocket with
-  subprotocol `wayfarer-transport`.
+- **Two carrier types**: `ws` (capability value `1`) over a WebSocket with
+  subprotocol `wayfarer-transport`, and `webtransport` (value `3`) over HTTP/3 —
+  one control stream for stream-0 frames, one stream per WTP stream for that
+  stream's data and stream-scoped frames, and a writer task per stream so a
+  stalled stream never becomes a stalled carrier. `carrier = 3` is advertised to
+  version-2 peers only, and only when the endpoint is actually listening.
 - **TCP streams**: `CONNECT proto = 1`, `DATA`, `FIN`, `WINDOW`, `RESET`,
   `PING`/`PONG`, `GOAWAY`, `RESOLVE`/`RESOLVED`, per-carrier and per-stream flow
   control, half-close, and the misbinding rules of draft 02 §8.3.
@@ -30,13 +34,17 @@ Serves, completely:
 
 Deliberately **not** here, and not advertised in any capability list:
 
-- WebTransport/QUIC (A2), UDP associations (A3), `DATAGRAM` (A3), priorities and
-  per-destination pacing (A4), session/stream resumption (A5), multipath (A5).
-  Each is a later milestone. `DATAGRAM` is refused with
+- UDP associations (A3), `DATAGRAM` (A3), stream resumption (A5), and anything
+  that needs a datagram. `DATAGRAM` is refused with
   `RESET`/`BLOCKED_BY_POLICY`, `CONNECT proto = 2` with
   `RESET`/`BLOCKED_BY_POLICY`, and `RESUME` with `ERROR`/`PROTOCOL_VIOLATION`.
-  `session-resume` is advertised because the token chain works; `stream-resume`
-  never is, because `RESUME`/`RESUMED` are unimplemented.
+  `session-resume` is advertised because the token chain works — including
+  across carriers — while `stream-resume` never is, because `RESUME`/`RESUMED`
+  are unimplemented. Carrier value `4` (`webtransport-datagrams`) is never
+  advertised and `max_datagram` stays 0: `DATAGRAM` needs UDP associations, and
+  A3 owns those.
+- Per-destination pacing beyond the scheduler in `sched` (A4's adaptive
+  controller), and resumption of any kind (A5).
 - Raw TCP carriers (value `2`), which are reserved by the draft.
 - Any HTTP knowledge. The relay forwards bytes and cannot read them.
 
@@ -49,7 +57,10 @@ Deliberately **not** here, and not advertised in any capability list:
 | `src/negotiate.rs` | Version selection, caps encoding, caps checks, session caps key. |
 | `src/codec.rs` | Frame builders and message decoding, over `wtp`. |
 | `src/session.rs` | Sessions, the token chain, carrier slots, the stream table. |
-| `src/carrier/` | One carrier: handshake, frame dispatch, idle timeout. |
+| `src/carrier/` | One carrier: handshake, frame dispatch, idle timeout, over either transport. |
+| `src/carrier/link/` | The transport itself: `ws` (one coalesced WebSocket) and `wt` (a control stream, one stream per WTP stream, one writer per stream). |
+| `src/webtransport.rs` | The QUIC/HTTP-3 endpoint, its TLS identity, and the per-IP cap it shares with the WebSocket listener. |
+| `src/bin/wt_client/` | `relayd-wt-client`: a WebTransport client for the tests, until the browser has one. |
 | `src/forward.rs` | One stream: dial, forward under both windows, end. |
 | `src/window.rs` | A byte ledger with a waker — used for both windows. |
 | `src/pool.rs` | Reusable frame buffers, recycled through the WebSocket sink. |
@@ -70,6 +81,7 @@ one, what it buys, and what happens without it:
 | `tokio-tungstenite` | The WebSocket server handshake (SHA-1 accept key, subprotocol selection), RFC 6455 framing, and the `Bytes` its messages are made of — a pooled frame reaches the sink through `Bytes::from_owner` and comes back when the sink drops it. | ~150 lines of handshake plus our own framing; it is the part of a WebSocket that is easiest to get subtly wrong, which is why it is a dependency rather than code. |
 | `futures-util` (`sink`) | `Sink`/`Stream` combinators used by `tokio-tungstenite`. | Comes with `tokio-tungstenite`'s API; no real alternative. |
 | `getrandom` | 16-byte session tokens from the OS CSPRNG (§8.4). | `/dev/urandom` on unix, `RtlGenRandom` on Windows. If randomness fails, the relay sends no token and the next attach starts a fresh session (fail closed). |
+| `wtransport` 0.7 | The WebTransport-over-HTTP/3 server: QUIC (through `quinn` 0.11), the HTTP/3 CONNECT upgrade, WebTransport stream headers and capsules, and the TLS 1.3 identity. It is the only reason there is a QUIC carrier at all — writing HTTP/3 in this crate would be a second protocol implementation, which `AGENTS.md` rule 3 forbids. | Ship the WebSocket carrier alone and keep `carrier = 3` unadvertised: the plan's own risk note says a capability that does not work stays off rather than being faked over TCP. A hand-rolled `quinn` + `h3` + `h3-webtransport` stack is the middle road, and it was rejected as three dependencies doing what one crate does, each with its own draft-version skew. |
 
 Test-only: `serde_json`, to read `spec/vectors.json` in `tests/vectors.rs`. It is
 not on the data path.
@@ -106,6 +118,9 @@ Every queue is a fixed cap; nothing grows per frame or per stream.
 | Carriers per session | 4 | Policy, not negotiated (§8.1). |
 | Sessions | 4096, then `ERROR`/`THROTTLED` | Bounds the token table. |
 | Retained stream state after a carrier loss | none | No `stream-resume` in this build: a lost carrier loses its streams, so there is no replay buffer or retained table to bound. |
+| Data queued per WebTransport stream | 4 × 16 KiB frames (`STREAM_QUEUE`) | One stream's writer queue. A client that stops reading one stream fills it and the scheduler moves on; its WTP window (256 KiB) bounds the rest. |
+| Stream control frames per WebTransport stream | unbounded, one per `WINDOW`/`FIN`/`RESET` | A `WINDOW` is issued at most once per half-window of arrivals and its queue drains with the writer, so this holds a handful of small frames. It is separate from the data queue on purpose: a grant must never be dropped. |
+| Parked WebTransport streams per carrier | 256 (`max_streams`), a stream waiting for its `CONNECT` counts | A client that opens streams it never uses cannot cost more than this. |
 
 Worst case per session with defaults: 256 streams × (256 KiB inbound + 64 KiB read
 + 64 KiB frame in hand) ≈ 96 MiB, plus 4 carriers × (8 MiB queued + 4 MiB pooled
@@ -136,10 +151,21 @@ cargo build --release
 ./target/release/relayd                       # :8081, ports 443/80, private off
 ./target/release/relayd --port=0 --allow-private --ports=any    # harness mode
 ./target/release/relayd --threads=1 --max-streams=256 --idle-ms=60000
+./target/release/relayd --wt-port=4433                             # add WebTransport, self-signed
+./target/release/relayd --wt-port=4433 --wt-cert=cert.pem --wt-key=key.pem
 ```
 
 Flags: `--port`, `--host`, `--ports=443,80|any`, `--allow-private`,
-`--max-streams`, `--idle-ms`, `--grace-ms`, `--max-conn-per-ip`, `--threads`.
+`--max-streams`, `--idle-ms`, `--grace-ms`, `--max-conn-per-ip`, `--threads`,
+`--wt-port`, `--wt-cert`, `--wt-key`. WebTransport is UDP: `--wt-port=0` picks a
+free port and the line
+
+```
+relayd webtransport on 127.0.0.1:4433 cert-sha256=aa:bb:…
+```
+
+is what a client pins. Without `--wt-cert`/`--wt-key` the endpoint generates a
+self-signed certificate, which is a harness convenience and not a deployment.
 
 ## Tests and gates
 
@@ -147,6 +173,7 @@ Flags: `--port`, `--host`, `--ports=443,80|any`, `--allow-private`,
 cargo test                      # 20: window, address parity, negotiation, vectors
 node test/parity.mjs            # the Node side of the parity table
 node test/interop.mjs           # Rust↔Node, both directions
+node test/webtransport.mjs      # A2's gate: WebTransport transfer, refusals, a stalled stream under loss
 node test/soak.mjs              # 1 GiB byte-identical, 100 streams, churn
 node bench/throughput.mjs       # Node vs Rust, per core
 ```
@@ -155,6 +182,17 @@ All of them need `(cd ../relay && npm ci)` once for the `ws` package the Node te
 client uses.
 
 Results on a Ryzen 5 5500GT (Windows 11, Node 24):
+
+- `test/webtransport.mjs`: 5 checks — 4 streams × 256 KiB byte-identical over
+  the WebTransport carrier with `carrier = 1` and `carrier = 3` advertised to a
+  v2 peer and neither to a v1 peer; a WebTransport attach that omits
+  `carrier = 3` refused with `ERROR`/`PROTOCOL_VIOLATION` and one that
+  handshakes as version 1 refused with `ERROR`/`BLOCKED_BY_POLICY`, both leaving
+  the relay serving; a session that survives a refused attach and whose token
+  still attaches a WebTransport carrier that continues the session's stream id
+  sequence; and 7 streams × 1 MiB completing byte-identically beside one stalled
+  stream through a UDP proxy dropping 5% of datagrams both ways (≈690 datagrams
+  dropped), with the stalled stream moving none of its 1 MiB back.
 
 - `cargo test`: 20 passed — every frame in `spec/vectors.json` decodes through
   this crate's codec, the v2 `HELLO` and caps vectors round-trip, and the address
@@ -198,3 +236,34 @@ WebSocket without an intermediate copy.
   carrier, exactly as the Node relay does.
 - **The wire is `wtp`'s.** `src/codec.rs` composes frames out of `wtp::frame`; it
   does not know a byte layout of its own.
+- **One transport layer, two transports.** `carrier::link` is the only code that
+  knows whether a carrier is a WebSocket or a WebTransport connection. Above it,
+  `carrier/mod.rs` runs one handshake, one frame dispatcher, one scheduler and
+  one stream table for both.
+- **The WebTransport carrier's shape** (draft 02 §3.5.1): the client's first
+  bidirectional stream is the control channel and carries stream-0 frames, whose
+  first bytes are the preface; every stream after it carries one WTP stream, and
+  its first bytes are that stream's id as a varint. A `CONNECT` and the stream it
+  belongs to travel on different QUIC streams, so either can arrive first: the
+  relay parks a stream it does not know yet and adopts it when the `CONNECT`
+  lands, bounded by `max_streams`.
+- **A stream's frames go on its own stream**, `WINDOW` included (§8.3), which is
+  what keeps one stream's loss from stalling another's. A refusal is written to
+  the stream it belongs to even when the client has not opened that stream yet:
+  the refusal waits and is delivered when it appears.
+- **A stalled stream is a parked writer, not a blocked carrier.** Each stream's
+  writer owns its `SendStream`, so QUIC flow control parks that stream alone; the
+  scheduler passes it over without spending its share and serves a neighbour.
+  When a writer takes a frame it raises a signal the carrier selects on, so a
+  stream that becomes writable again is served without waiting for an unrelated
+  frame to arrive.
+- **Credit that arrives late still counts.** A stream leaves the session table as
+  soon as its origin side ends, while the carrier may still hold its last bytes;
+  a `WINDOW` for it is applied to the scheduler's queue entry rather than
+  dropped. Without that, a transfer that outlives one stream window stalls, which
+  is exactly what a 512 KiB transfer through a 256 KiB window did before this
+  was fixed.
+- **One `ERROR` is not lost to the close that follows it.** A QUIC
+  `CONNECTION_CLOSE` abandons whatever is still buffered on a stream, so a
+  carrier that fails finishes its control stream and gives it 150 ms before
+  closing the connection.

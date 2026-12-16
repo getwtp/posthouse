@@ -1,13 +1,18 @@
 //! `relayd [--port=N] [--host=ADDR] [--allow-private] [--ports=443,80|any] …`
 //!
 //! The listener prints the address it bound, so a harness can start it on port 0
-//! and read the real number back.
+//! and read the real number back. With `--wt-port` it also serves WebTransport
+//! and prints the certificate digest a client pins.
 
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use relayd::{Config, Server};
+use relayd::webtransport;
+use relayd::{Config, Shared};
 use tokio::net::TcpListener;
+use wtransport::endpoint::endpoint_side::Server as ServerSide;
+use wtransport::tls::Sha256DigestFmt;
+use wtransport::{Endpoint, Identity};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -43,6 +48,10 @@ fn main() {
     let port: u16 = flag("port").and_then(|v| v.parse().ok()).unwrap_or(8081);
     let host = flag("host").unwrap_or_else(|| "127.0.0.1".to_string());
     let threads: usize = flag("threads").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let wt_port: Option<u16> = flag("wt-port").and_then(|v| v.parse().ok());
+    let wt_cert = flag("wt-cert");
+    let wt_key = flag("wt-key");
+    cfg.webtransport = wt_port.is_some();
 
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all();
@@ -70,8 +79,30 @@ fn main() {
             cfg.max_streams,
             cfg.idle_timeout.as_millis()
         );
+
+        let shared = Shared::new(cfg);
+        if let Some(wt_port) = wt_port {
+            let identity = match (wt_cert, wt_key) {
+                (Some(cert), Some(key)) => Identity::load_pemfiles(cert, key)
+                    .await
+                    .expect("webtransport certificate"),
+                _ => Identity::self_signed(["localhost", "127.0.0.1"])
+                    .expect("self-signed certificate"),
+            };
+            let digest = identity.certificate_chain().as_slice()[0]
+                .hash()
+                .fmt(Sha256DigestFmt::DottedHex);
+            let wt_bind: SocketAddr = format!("{host}:{wt_port}").parse().expect("address");
+            let endpoint: Endpoint<ServerSide> =
+                webtransport::bind(wt_bind, identity).expect("webtransport bind");
+            let wt_bound = endpoint.local_addr().expect("webtransport address");
+            println!("relayd webtransport on {wt_bound} cert-sha256={digest}");
+            let wt_shared = shared.clone();
+            tokio::spawn(async move { webtransport::serve(wt_shared, endpoint).await });
+        }
+
         use std::io::Write;
         std::io::stdout().flush().ok();
-        Server::new(cfg).serve(listener).await;
+        relayd::serve_ws(shared, listener).await;
     });
 }
