@@ -1,5 +1,5 @@
 // The Node side of the address parity table: `relay/src/address.mjs` must give
-// the same answer as `relayd` does for every destination in the shared table.
+// the same answer as `posthouse` does for every destination in the shared table.
 //
 //   node test/parity.mjs            # after (cd ../relay && npm ci)
 

@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
-use relayd::config::Config;
-use relayd::route::Route;
-use relayd::session::{CarrierSlot, Meta, OpenStream, Sessions, StreamCtl, StreamKind};
+use posthouse::config::Config;
+use posthouse::route::Route;
+use posthouse::session::{CarrierSlot, Meta, OpenStream, Sessions, StreamCtl, StreamKind};
 use wtp::wire::caps::{Cap, CARRIER, CARRIER_WS};
 
 fn caps() -> Vec<Cap> {

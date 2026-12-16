@@ -13,7 +13,7 @@
 //   4. one stalled WTP stream leaves its neighbours unaffected under emulated
 //      loss, which is the whole reason for a stream per stream.
 //
-// The client is `relayd-wt-client`, written in this tree: the browser's carrier
+// The client is `posthouse-wt-client`, written in this tree: the browser's carrier
 // is the next milestone, so the evidence today is a Rust client over the same
 // wire.
 
@@ -40,12 +40,12 @@ const BIN = (name) => {
 /// Starts the Rust relay with both carriers and resolves with both addresses and
 /// the certificate digest a WebTransport client pins.
 function rustRelay(args = []) {
-  const child = spawn(BIN("relayd"), ["--port=0", "--wt-port=0", ...args], {
+  const child = spawn(BIN("posthouse"), ["--port=0", "--wt-port=0", ...args], {
     stdio: ["ignore", "pipe", "inherit"],
   });
   return new Promise((resolve, reject) => {
     let buffered = "";
-    const timer = setTimeout(() => reject(new Error("relayd did not start")), 15_000);
+    const timer = setTimeout(() => reject(new Error("posthouse did not start")), 15_000);
     const done = () => {
       const ws = buffered.match(/listening on 127\.0\.0\.1:(\d+)/);
       const wt = buffered.match(/webtransport on 127\.0\.0\.1:(\d+) cert-sha256=([0-9a-f:]+)/);
@@ -58,14 +58,14 @@ function rustRelay(args = []) {
       buffered += chunk.toString();
       done();
     });
-    child.on("exit", (code) => reject(new Error(`relayd exited ${code}`)));
+    child.on("exit", (code) => reject(new Error(`posthouse exited ${code}`)));
   });
 }
 
 /// Runs the WebTransport client and returns its stdout plus its exit code.
 function wtClient(relay, args, { url, timeout = 120_000 } = {}) {
   const child = spawn(
-    BIN("relayd-wt-client"),
+    BIN("posthouse-wt-client"),
     [
       `--url=${url ?? `https://127.0.0.1:${relay.wtPort}`}`,
       `--cert-hash=${relay.digest}`,

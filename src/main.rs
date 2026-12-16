@@ -1,4 +1,4 @@
-//! `relayd [--port=N] [--host=ADDR] [--allow-private] [--ports=443,80|any]
+//! `posthouse [--port=N] [--host=ADDR] [--allow-private] [--ports=443,80|any]
 //!         [--wt-port=N] [--udp-ports=443|any] [--max-datagram=1200]
 //!         [--session-resume=off] [--stream-resume=off]
 //!         [--retained-streams=N] [--retained-bytes=N] …`
@@ -10,8 +10,8 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use relayd::webtransport;
-use relayd::{Config, Shared};
+use posthouse::webtransport;
+use posthouse::{Config, Shared};
 use tokio::net::TcpListener;
 use wtransport::endpoint::endpoint_side::Server as ServerSide;
 use wtransport::tls::Sha256DigestFmt;
@@ -113,9 +113,9 @@ fn main() {
         let addr: SocketAddr = format!("{host}:{port}").parse().expect("address");
         let listener = TcpListener::bind(addr).await.expect("bind");
         let bound = listener.local_addr().expect("local address");
-        println!("relayd listening on {bound}");
+        println!("posthouse listening on {bound}");
         println!(
-            "relayd policy ports={} private={} max_streams={} idle_ms={} udp_ports={} max_datagram={} max_udp={} udp_rate={} udp_out_rate={} udp_idle_ms={}",
+            "posthouse policy ports={} private={} max_streams={} idle_ms={} udp_ports={} max_datagram={} max_udp={} udp_rate={} udp_out_rate={} udp_idle_ms={}",
             match &cfg.allow_ports {
                 None => "any".to_string(),
                 Some(ports) => ports
@@ -158,13 +158,13 @@ fn main() {
             let endpoint: Endpoint<ServerSide> =
                 webtransport::bind(wt_bind, identity).expect("webtransport bind");
             let wt_bound = endpoint.local_addr().expect("webtransport address");
-            println!("relayd webtransport on {wt_bound} cert-sha256={digest}");
+            println!("posthouse webtransport on {wt_bound} cert-sha256={digest}");
             let wt_shared = shared.clone();
             tokio::spawn(async move { webtransport::serve(wt_shared, endpoint).await });
         }
 
         use std::io::Write;
         std::io::stdout().flush().ok();
-        relayd::serve_ws(shared, listener).await;
+        posthouse::serve_ws(shared, listener).await;
     });
 }

@@ -1,4 +1,4 @@
-//! The datagram side of `relayd-wt-client`: A3's gate, driven from the client.
+//! The datagram side of `posthouse-wt-client`: A3's gate, driven from the client.
 //!
 //! A UDP echo origin answers every datagram with itself, and this scenario proves
 //! what draft 02 §5 promises about the path: boundaries survive exactly (a

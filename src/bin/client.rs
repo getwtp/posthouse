@@ -1,4 +1,4 @@
-//! `relayd-client`: the `wtp` crate's own client, driven over one WebSocket, used
+//! `posthouse-client`: the `wtp` crate's own client, driven over one WebSocket, used
 //! by the interop test to prove the Rust relay and the Node relay agree in both
 //! directions.
 //!
@@ -147,7 +147,7 @@ async fn main() {
     }
 
     println!(
-        "relayd-client ok streams={streams} bytes={} version={version} mismatches=0",
+        "posthouse-client ok streams={streams} bytes={} version={version} mismatches=0",
         bytes * streams
     );
     let _ = ws.close(None).await;

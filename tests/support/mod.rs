@@ -24,7 +24,7 @@ use wtp::wire::caps::{Cap, Encoding, CARRIER, CARRIER_WS, SESSION_RESUME, STREAM
 use wtp::wire::hello::{self, Hello};
 use wtp::wire::resume;
 
-use relayd::{codec, serve_ws, Config, Shared};
+use posthouse::{codec, serve_ws, Config, Shared};
 
 /// A relay listening on a port the OS picked, so tests never collide.
 pub struct Relay {

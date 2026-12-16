@@ -30,12 +30,12 @@ const STREAMS = Number(args.streams ?? 100);
 const SECONDS = Number(args.seconds ?? 30);
 const STREAM_BYTES = Number(args["stream-bytes"] ?? 256 * 1024);
 const RSS_LIMIT_MB = Number(args["rss-limit-mb"] ?? 256);
-const RELAY = args.relay ?? "relayd";
+const RELAY = args.relay ?? "posthouse";
 const CHUNK = 64 * 1024;
 
 const BIN = () => {
   for (const profile of ["release", "debug"]) {
-    const candidate = path.join(HERE, "..", "target", profile, `relayd${process.platform === "win32" ? ".exe" : ""}`);
+    const candidate = path.join(HERE, "..", "target", profile, `posthouse${process.platform === "win32" ? ".exe" : ""}`);
     if (fs.existsSync(candidate)) return candidate;
   }
   throw new Error("build first: cargo build --release");
@@ -73,10 +73,10 @@ function rustRelay() {
   const child = spawn(BIN(), ["--port=0", "--allow-private", "--ports=any", ...(process.env.THREADS ? [`--threads=${process.env.THREADS}`] : [])], {
     stdio: ["ignore", "pipe", "inherit"],
   });
-  return waitFor(child, "relayd", /listening on 127\.0\.0\.1:(\d+)/).then((match) => ({
+  return waitFor(child, "posthouse", /listening on 127\.0\.0\.1:(\d+)/).then((match) => ({
     child,
     port: Number(match[1]),
-    label: "relayd (Rust)",
+    label: "posthouse (Rust)",
   }));
 }
 

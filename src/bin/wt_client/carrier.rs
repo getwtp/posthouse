@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 use wtransport::tls::Sha256Digest;
 use wtransport::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, VarInt};
 
-use relayd::carrier::link::whole_frames;
+use posthouse::carrier::link::whole_frames;
 
 use super::proto::{Channel, Outgoing};
 

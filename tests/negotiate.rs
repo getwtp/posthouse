@@ -1,8 +1,8 @@
 //! Negotiation and framing decisions, against the same cases `relay/test/*.test.mjs`
 //! pins on the Node side.
 
-use relayd::codec;
-use relayd::negotiate::{
+use posthouse::codec;
+use posthouse::negotiate::{
     advertised_carriers, check_caps, offer_encoding, select_version, server_caps, session_caps_key,
     Caps,
 };

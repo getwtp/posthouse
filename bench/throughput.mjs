@@ -3,7 +3,7 @@
 //
 //   node bench/throughput.mjs                          # Node vs Rust, 256 MiB × 3
 //   node bench/throughput.mjs --bytes=67108864 --trials=1
-//   node bench/throughput.mjs --relayd=target/release/relayd-a.exe,target/release/relayd-b.exe
+//   node bench/throughput.mjs --posthouse=target/release/posthouse-a.exe,target/release/posthouse-b.exe
 //
 // Every relay is a separate process fed by the same client and the same origin,
 // so the client is the constant. The Rust relay runs with `--threads=1` and the
@@ -109,7 +109,7 @@ function waitFor(child, pattern) {
   });
 }
 
-async function rustRelay(originPort, exe = binary("relayd"), label = "Rust (relayd, 1 thread)") {
+async function rustRelay(originPort, exe = binary("posthouse"), label = "Rust (posthouse, 1 thread)") {
   const port = await freePort();
   const child = spawn(
     exe,
@@ -141,7 +141,7 @@ async function nodeRelay(originPort) {
 function rustTrial(relayPort, originPort) {
   const started = Date.now();
   const child = spawn(
-    binary("relayd-client"),
+    binary("posthouse-client"),
     [
       `--url=ws://127.0.0.1:${relayPort}`,
       "--host=127.0.0.1",
@@ -156,7 +156,7 @@ function rustTrial(relayPort, originPort) {
     let out = "";
     child.stdout.on("data", (chunk) => (out += chunk.toString()));
     child.on("exit", (code) => {
-      if (code !== 0) return reject(new Error(`relayd-client exited ${code}`));
+      if (code !== 0) return reject(new Error(`posthouse-client exited ${code}`));
       if (!/mismatches=0/.test(out)) return reject(new Error(`client reported: ${out}`));
       resolve({ seconds: (Date.now() - started) / 1000, mib: BYTES / 1048576 });
     });
@@ -228,11 +228,11 @@ const median = (values) => {
 const origin = await streamingOrigin();
 
 // Which relays to measure: the Node reference plus the built Rust relay by
-// default, or exactly the builds `--relayd` names.
-const relayd = args.relayd ? args.relayd.split(",") : null;
+// default, or exactly the builds `--posthouse` names.
+const posthouse = args.posthouse ? args.posthouse.split(",") : null;
 const relays = [];
-if (relayd) {
-  for (const exe of relayd) {
+if (posthouse) {
+  for (const exe of posthouse) {
     relays.push(await rustRelay(origin.port, exe, `Rust (${path.basename(exe)})`));
   }
 } else {

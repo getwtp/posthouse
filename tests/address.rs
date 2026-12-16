@@ -3,7 +3,7 @@
 //! `relay/src/address.mjs`'s own output, and `test/parity.mjs` re-checks the Node
 //! side so a change to either implementation breaks a test.
 
-use relayd::address::block_reason;
+use posthouse::address::block_reason;
 
 fn table() -> Vec<(String, Option<String>)> {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/test/address-table.json");
@@ -52,10 +52,10 @@ fn a_parsed_address_gets_the_same_answer_as_its_text() {
         "2606:4700::1111",
         "2001:db8::1",
     ] {
-        let (_, bytes) = relayd::address::canonicalize(text).expect("address");
-        let ip = relayd::address::ip_from_option(&bytes).expect("ip");
+        let (_, bytes) = posthouse::address::canonicalize(text).expect("address");
+        let ip = posthouse::address::ip_from_option(&bytes).expect("ip");
         assert_eq!(
-            relayd::address::block_reason_ip(ip).map(str::to_string),
+            posthouse::address::block_reason_ip(ip).map(str::to_string),
             block_reason(text).map(str::to_string),
             "{text}"
         );
@@ -65,7 +65,7 @@ fn a_parsed_address_gets_the_same_answer_as_its_text() {
 #[test]
 fn the_connect_ip_option_keeps_sixteen_bytes() {
     let sixteen = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-    let ip = relayd::address::ip_from_option(&sixteen).expect("ipv6");
+    let ip = posthouse::address::ip_from_option(&sixteen).expect("ipv6");
     assert_eq!(ip.to_string(), "2001:db8::1");
-    assert!(relayd::address::ip_from_option(&[1, 2, 3]).is_none());
+    assert!(posthouse::address::ip_from_option(&[1, 2, 3]).is_none());
 }

@@ -1,5 +1,5 @@
 [package]
-name = "relayd"
+name = "posthouse"
 version = "0.1.0"
 edition = "2021"
 description = "The production Wayfarer relay: a native server state machine over the wtp wire codec."
@@ -9,19 +9,19 @@ readme = "README.md"
 publish = false
 
 [lib]
-name = "relayd"
+name = "posthouse"
 path = "src/lib.rs"
 
 [[bin]]
-name = "relayd"
+name = "posthouse"
 path = "src/main.rs"
 
 [[bin]]
-name = "relayd-client"
+name = "posthouse-client"
 path = "src/bin/client.rs"
 
 [[bin]]
-name = "relayd-wt-client"
+name = "posthouse-wt-client"
 path = "src/bin/wt_client/main.rs"
 
 [dependencies]

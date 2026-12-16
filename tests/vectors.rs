@@ -2,8 +2,8 @@
 //! has to decode here exactly as it does in the Node relay, and the frames this
 //! relay writes have to be byte-identical to the vectors that pin them.
 
-use relayd::codec;
-use relayd::negotiate;
+use posthouse::codec;
+use posthouse::negotiate;
 use wtp::frame as wf;
 use wtp::wire::caps::Encoding;
 use wtp::wire::{connect, hello, resume};
@@ -141,7 +141,7 @@ fn connect_udp_keeps_all_sixteen_ip_bytes() {
     assert_eq!(request.port, 443);
     assert_eq!(request.ip().expect("ip option").len(), 16);
     assert_eq!(
-        relayd::address::canonicalize("2001:db8::1")
+        posthouse::address::canonicalize("2001:db8::1")
             .expect("ipv6")
             .1,
         request.ip().expect("ip option")

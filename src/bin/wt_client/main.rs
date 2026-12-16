@@ -1,4 +1,4 @@
-//! `relayd-wt-client`: the WebTransport client for A2's gate.
+//! `posthouse-wt-client`: the WebTransport client for A2's gate.
 //!
 //! There is no browser carrier yet — that is the next thread — so the evidence
 //! that the relay serves WebTransport is a Rust client written here. It
@@ -7,7 +7,7 @@
 //! the wrong thing so the refusal path is exercised on the real wire.
 //!
 //! ```sh
-//! relayd-wt-client --url=https://127.0.0.1:4433 --cert-hash=a0:… --host=127.0.0.1 \
+//! posthouse-wt-client --url=https://127.0.0.1:4433 --cert-hash=a0:… --host=127.0.0.1 \
 //!     --port=9000 --bytes=1048576 --streams=4 [--stall=4] [--omit-carrier] [--version=1]
 //! ```
 

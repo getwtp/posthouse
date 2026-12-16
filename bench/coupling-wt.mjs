@@ -1,14 +1,14 @@
 // Carrier coupling on the WebTransport carrier: what one stalled stream costs
 // its neighbours when every WTP stream has its own QUIC stream.
 //
-//   (cd relayd && cargo build --release)
+//   (cd posthouse && cargo build --release)
 //   node bench/coupling-wt.mjs                 # 32 streams, 5% loss, 3 trials
 //   node bench/coupling-wt.mjs --streams=8 --trials=1 --loss=0.01
 //   node bench/coupling-wt.mjs --delay=20      # propagation delay; see below
 //
 // The WebSocket side of the same question is `bench/coupling.mjs` in the tree
 // root, over the TCP emulator. This one uses the UDP loss proxy the A2 gate
-// already uses (`relayd/test/loss.mjs`), because QUIC is encrypted and there is
+// already uses (`posthouse/test/loss.mjs`), because QUIC is encrypted and there is
 // nothing below the datagram to model. The comparison that decides draft 02's
 // `webtransport` carrier default is the *stall penalty within a carrier*:
 // no-stall and stalled runs on the same path, same streams, same payload.
@@ -48,12 +48,12 @@ const BIN = (name) => {
 };
 
 function rustRelay() {
-  const child = spawn(BIN("relayd"), ["--port=0", "--wt-port=0", "--allow-private", "--ports=any"], {
+  const child = spawn(BIN("posthouse"), ["--port=0", "--wt-port=0", "--allow-private", "--ports=any"], {
     stdio: ["ignore", "pipe", "inherit"],
   });
   return new Promise((resolve, reject) => {
     let buffered = "";
-    const timer = setTimeout(() => reject(new Error("relayd did not start")), 15_000);
+    const timer = setTimeout(() => reject(new Error("posthouse did not start")), 15_000);
     child.stdout.on("data", (chunk) => {
       buffered += chunk.toString();
       const ws = buffered.match(/listening on 127\.0\.0\.1:(\d+)/);
@@ -62,7 +62,7 @@ function rustRelay() {
       clearTimeout(timer);
       resolve({ child, wtPort: Number(wt[1]), digest: wt[2] });
     });
-    child.on("exit", (code) => reject(new Error(`relayd exited ${code}`)));
+    child.on("exit", (code) => reject(new Error(`posthouse exited ${code}`)));
   });
 }
 
@@ -80,7 +80,7 @@ async function echoOrigin() {
 
 function wtClient(relay, origin, linkPort, extra) {
   const child = spawn(
-    BIN("relayd-wt-client"),
+    BIN("posthouse-wt-client"),
     [
       `--url=https://127.0.0.1:${linkPort}`,
       `--cert-hash=${relay.digest}`,

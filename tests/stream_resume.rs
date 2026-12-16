@@ -10,7 +10,7 @@ mod support;
 use support::{caps, connect, resume, resume_and_read, resumed, source, start, window, Carrier};
 use wtp::frame;
 
-use relayd::Config;
+use posthouse::Config;
 
 fn config() -> Config {
     Config {

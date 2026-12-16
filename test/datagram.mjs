@@ -19,7 +19,7 @@
 //   6. `DATA` on an association and `DATAGRAM` on a TCP stream reset that stream
 //      with `PROTOCOL_VIOLATION` and leave the session alive.
 //
-// The client is `relayd-wt-client` in this tree; the echo origin is a Node UDP
+// The client is `posthouse-wt-client` in this tree; the echo origin is a Node UDP
 // socket, so nothing here believes the relay's own account of what it forwarded.
 
 import assert from "node:assert/strict";
@@ -43,19 +43,19 @@ const BIN = (name) => {
   throw new Error(`build first: cargo build --release (looking for ${name})`);
 };
 
-/// Starts relayd with both carriers and resolves with its addresses, its digest
+/// Starts posthouse with both carriers and resolves with its addresses, its digest
 /// and the policy line it printed.
 function rustRelay(args = []) {
-  const child = spawn(BIN("relayd"), ["--port=0", "--wt-port=0", ...args], {
+  const child = spawn(BIN("posthouse"), ["--port=0", "--wt-port=0", ...args], {
     stdio: ["ignore", "pipe", "inherit"],
   });
   return new Promise((resolve, reject) => {
     let buffered = "";
-    const timer = setTimeout(() => reject(new Error("relayd did not start")), 15_000);
+    const timer = setTimeout(() => reject(new Error("posthouse did not start")), 15_000);
     const done = () => {
       const ws = buffered.match(/listening on 127\.0\.0\.1:(\d+)/);
       const wt = buffered.match(/webtransport on 127\.0\.0\.1:(\d+) cert-sha256=([0-9a-f:]+)/);
-      const policy = buffered.match(/relayd policy .*/);
+      const policy = buffered.match(/posthouse policy .*/);
       if (!ws || !wt) return false;
       clearTimeout(timer);
       resolve({
@@ -71,14 +71,14 @@ function rustRelay(args = []) {
       buffered += chunk.toString();
       done();
     });
-    child.on("exit", (code) => reject(new Error(`relayd exited ${code}`)));
+    child.on("exit", (code) => reject(new Error(`posthouse exited ${code}`)));
   });
 }
 
 /// Runs a client and returns its stdout, stderr and exit code.
 function wtClient(relay, args, { url, timeout = 120_000 } = {}) {
   const child = spawn(
-    BIN("relayd-wt-client"),
+    BIN("posthouse-wt-client"),
     [`--url=${url ?? `https://127.0.0.1:${relay.wtPort}`}`, `--cert-hash=${relay.digest}`, ...args],
     { stdio: ["ignore", "pipe", "pipe"] },
   );

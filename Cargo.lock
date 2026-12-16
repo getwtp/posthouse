@@ -642,6 +642,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
+name = "posthouse"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "getrandom 0.2.17",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "wtp",
+ "wtransport",
+]
+
+[[package]]
 name = "potential_utf"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -817,19 +830,6 @@ dependencies = [
  "time",
  "x509-parser",
  "yasna",
-]
-
-[[package]]
-name = "relayd"
-version = "0.1.0"
-dependencies = [
- "futures-util",
- "getrandom 0.2.17",
- "serde_json",
- "tokio",
- "tokio-tungstenite",
- "wtp",
- "wtransport",
 ]
 
 [[package]]

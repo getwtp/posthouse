@@ -4,7 +4,7 @@
 //   node test/matrix.mjs --json     # plus the machine-readable table
 //
 // Every cell below is a real transfer or a real refusal against a real relay:
-// the Node reference (`relay/src`) in-process, and `relayd` spawned from this
+// the Node reference (`relay/src`) in-process, and `posthouse` spawned from this
 // tree. The client is the same minimal WTP client the Node relay's own tests
 // use, so a cell asserts the bytes on the wire and nothing about either relay's
 // internal state. A cell that cannot be exercised yet is a `gap` with its owner
@@ -101,16 +101,16 @@ async function nodeRelay(opts = {}) {
   return { kind: "node", port, relay };
 }
 
-/// Starts relayd with both transports; the WebSocket port, the WebTransport
+/// Starts posthouse with both transports; the WebSocket port, the WebTransport
 /// port and the certificate digest its client pins.
 function rustRelay(args = []) {
-  const child = spawn(BIN("relayd"), ["--port=0", "--wt-port=0", ...args], {
+  const child = spawn(BIN("posthouse"), ["--port=0", "--wt-port=0", ...args], {
     stdio: ["ignore", "pipe", "inherit"],
   });
   cleanup.push({ close: () => child.kill() });
   return new Promise((resolve, reject) => {
     let buffered = "";
-    const timer = setTimeout(() => reject(new Error("relayd did not start")), 20_000);
+    const timer = setTimeout(() => reject(new Error("posthouse did not start")), 20_000);
     const done = () => {
       const ws = buffered.match(/listening on 127\.0\.0\.1:(\d+)/);
       const wt = buffered.match(/webtransport on 127\.0\.0\.1:(\d+) cert-sha256=([0-9a-f:]+)/);
@@ -128,13 +128,13 @@ function rustRelay(args = []) {
       buffered += chunk.toString();
       done();
     });
-    child.on("exit", (code) => reject(new Error(`relayd exited ${code}`)));
+    child.on("exit", (code) => reject(new Error(`posthouse exited ${code}`)));
   });
 }
 
 function wtClient(relay, args, timeout = 120_000) {
   const child = spawn(
-    BIN("relayd-wt-client"),
+    BIN("posthouse-wt-client"),
     [`--url=https://127.0.0.1:${relay.wtPort}`, `--cert-hash=${relay.digest}`, ...args],
     { stdio: ["ignore", "pipe", "pipe"] },
   );
@@ -644,7 +644,7 @@ try {
   }
 }
 
-// A relayd child and the last carriers keep handles open; the table is already
+// A posthouse child and the last carriers keep handles open; the table is already
 // written and the exit code decided, so stop on a short timer that lets stdout
 // flush rather than waiting for the event loop to drain.
 setTimeout(() => process.exit(process.exitCode ?? 0), 250);

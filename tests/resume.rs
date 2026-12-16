@@ -15,7 +15,7 @@ use wtp::frame;
 use wtp::wire::caps::{SESSION_RESUME, STREAM_RESUME};
 use wtp::wire::resume;
 
-use relayd::Config;
+use posthouse::Config;
 
 /// §8.4: the token from a `HELLO` attaches the next carrier to the same session,
 /// so the id space continues where it was — an id already spent is spent.

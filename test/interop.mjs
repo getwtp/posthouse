@@ -6,7 +6,7 @@
 // Rust relay through its handshakes, a real transfer, every policy refusal this
 // build makes, a token reattach and a `RESUME` that must be refused.
 //
-// Direction two: the `wtp` crate's own Rust client (`relayd-client`) drives the
+// Direction two: the `wtp` crate's own Rust client (`posthouse-client`) drives the
 // Node relay through a byte-identical transfer, so neither relay is only ever
 // tested against itself.
 
@@ -34,10 +34,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /// Starts the Rust relay on an ephemeral port and resolves once it prints one.
 function rustRelay(args = []) {
-  const child = spawn(BIN("relayd"), ["--port=0", ...args], { stdio: ["ignore", "pipe", "inherit"] });
+  const child = spawn(BIN("posthouse"), ["--port=0", ...args], { stdio: ["ignore", "pipe", "inherit"] });
   return new Promise((resolve, reject) => {
     let buffered = "";
-    const timer = setTimeout(() => reject(new Error("relayd did not start")), 10_000);
+    const timer = setTimeout(() => reject(new Error("posthouse did not start")), 10_000);
     child.stdout.on("data", (chunk) => {
       buffered += chunk.toString();
       const match = buffered.match(/listening on 127\.0\.0\.1:(\d+)/);
@@ -46,7 +46,7 @@ function rustRelay(args = []) {
         resolve({ child, port: Number(match[1]) });
       }
     });
-    child.on("exit", (code) => reject(new Error(`relayd exited ${code}`)));
+    child.on("exit", (code) => reject(new Error(`posthouse exited ${code}`)));
   });
 }
 
@@ -227,7 +227,7 @@ try {
   const port = server.address().port;
   try {
     const child = spawn(
-      BIN("relayd-client"),
+      BIN("posthouse-client"),
       [
         `--url=ws://127.0.0.1:${port}`,
         "--host=127.0.0.1",
@@ -241,7 +241,7 @@ try {
     let out = "";
     child.stdout.on("data", (chunk) => (out += chunk.toString()));
     const code = await new Promise((resolve) => child.on("exit", resolve));
-    assert.equal(code, 0, `relayd-client exited ${code}`);
+    assert.equal(code, 0, `posthouse-client exited ${code}`);
     assert.match(out, /ok streams=2 bytes=262144 version=2 mismatches=0/);
     ok("Rust wtp client ↔ Node relay: 262144 bytes byte-identical");
   } finally {
