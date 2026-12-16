@@ -30,6 +30,7 @@ const STREAMS = Number(args.streams ?? 100);
 const SECONDS = Number(args.seconds ?? 30);
 const STREAM_BYTES = Number(args["stream-bytes"] ?? 256 * 1024);
 const RSS_LIMIT_MB = Number(args["rss-limit-mb"] ?? 256);
+const RELAY = args.relay ?? "relayd";
 const CHUNK = 64 * 1024;
 
 const BIN = () => {
@@ -43,22 +44,54 @@ const BIN = () => {
 const pattern = Buffer.alloc(CHUNK);
 for (let i = 0; i < CHUNK; i++) pattern[i] = (i * 131 + 7) & 0xff;
 
-function rustRelay() {
-  const child = spawn(BIN(), ["--port=0", "--allow-private", "--ports=any"], {
-    stdio: ["ignore", "pipe", "inherit"],
-  });
+function waitFor(child, listener, pattern) {
   return new Promise((resolve, reject) => {
     let buffered = "";
-    const timer = setTimeout(() => reject(new Error("relayd did not start")), 10_000);
+    const timer = setTimeout(() => reject(new Error(`${listener} did not start`)), 10_000);
     child.stdout.on("data", (chunk) => {
       buffered += chunk.toString();
-      const match = buffered.match(/listening on 127\.0\.0\.1:(\d+)/);
+      const match = buffered.match(pattern);
       if (match) {
         clearTimeout(timer);
-        resolve({ child, port: Number(match[1]) });
+        resolve(match);
       }
     });
   });
+}
+
+function freePort() {
+  return new Promise((resolve) => {
+    const server = net.createServer();
+    server.listen(0, "127.0.0.1", () => {
+      const port = server.address().port;
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+function rustRelay() {
+  const child = spawn(BIN(), ["--port=0", "--allow-private", "--ports=any", ...(process.env.THREADS ? [`--threads=${process.env.THREADS}`] : [])], {
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  return waitFor(child, "relayd", /listening on 127\.0\.0\.1:(\d+)/).then((match) => ({
+    child,
+    port: Number(match[1]),
+    label: "relayd (Rust)",
+  }));
+}
+
+/// The Node reference, in its own process. Same client, same workload, and a
+/// separately sampled RSS, which is what makes the memory rows comparable: an
+/// in-process relay would count the client and the driver in the same number.
+async function nodeRelay() {
+  const port = await freePort();
+  const child = spawn(
+    process.execPath,
+    [path.join(HERE, "..", "..", "relay", "src", "relay.mjs"), String(port), "--allow-private", "--ports=any"],
+    { stdio: ["ignore", "pipe", "inherit"] },
+  );
+  await waitFor(child, "relay", /relay listening on :(\d+)/);
+  return { child, port, label: "relay (Node reference)" };
 }
 
 /// A streaming origin: `bytes` of the pattern, then end.
@@ -140,7 +173,7 @@ async function drain(client, id, total, onChunk) {
   return got;
 }
 
-const relay = await rustRelay();
+const relay = RELAY === "node" ? await nodeRelay() : await rustRelay();
 const big = await streamingOrigin(BYTES);
 const echo = await echoOrigin();
 let peakRss = 0;

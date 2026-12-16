@@ -10,11 +10,23 @@ import dgram from "node:dgram";
 /// Starts a lossy link in front of `target` and resolves with the port a client
 /// connects to. `drop` and `reorder` are fractions, 0..1, applied to each
 /// direction; `reorder` holds a packet back so the next one overtakes it, which
-/// is what a multipath or a heavily loaded queue does to datagrams.
-export function lossyLink({ target, drop = 0.05, reorder = 0, seed = 7 }) {
+/// is what a multipath or a heavily loaded queue does to datagrams. `delayMs`
+/// is one-way propagation delay, so a QUIC run can face the same RTT as the
+/// TCP emulator instead of a loopback that answers in microseconds.
+export function lossyLink({ target, drop = 0.05, reorder = 0, seed = 7, delayMs = 0 }) {
   const front = dgram.createSocket("udp4");
   const upstreams = new Map();
   const stats = { sent: 0, dropped: 0, returned: 0, reordered: 0 };
+  const later = (send) => {
+    if (delayMs <= 0) return send();
+    setTimeout(() => {
+      try {
+        send();
+      } catch {
+        // The destination went away in the meantime; a datagram is best effort.
+      }
+    }, delayMs);
+  };
 
   let state = seed;
   const coin = () => {
@@ -51,7 +63,7 @@ export function lossyLink({ target, drop = 0.05, reorder = 0, seed = 7 }) {
       up.on("message", (reply) => {
         if (!keep()) return;
         stats.returned += 1;
-        const send = (socket, packet) => socket.send(packet, from.port, from.address);
+        const send = (socket, packet) => later(() => socket.send(packet, from.port, from.address));
         if (swaps()) {
           const queued = held.down;
           held.down = reply;
@@ -67,7 +79,7 @@ export function lossyLink({ target, drop = 0.05, reorder = 0, seed = 7 }) {
     }
     if (!keep()) return;
     stats.sent += 1;
-    const send = (socket, body) => socket.send(body, target.port, target.host);
+    const send = (socket, body) => later(() => socket.send(body, target.port, target.host));
     if (swaps()) {
       const queued = held.up;
       held.up = packet;

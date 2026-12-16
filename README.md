@@ -161,8 +161,29 @@ Every queue is a fixed cap; nothing grows per frame or per stream.
 Worst case per session with defaults: 256 streams × (256 KiB inbound + 64 KiB read
 + 64 KiB frame in hand) ≈ 96 MiB, plus 4 carriers × (8 MiB queued + 4 MiB pooled
 frames) ≈ 144 MiB total.
-That is the ceiling; the soak measured 15.6 MiB because a transfer that is
-flowing never has every queue full at once.
+That is the ceiling; the soak measured 15.6 MiB on the Windows device below and
+13.6 MiB on the CI bench host, because a transfer that is flowing never has
+every queue full at once. The Node reference's own process peaked at 114.0 MiB
+on the same CI run.
+
+## Carrier defaults (A6, frozen 2026-12-16)
+
+- **Binding is pinned.** A stream lives on the carrier that carried its
+  `CONNECT`, for life; the relay never moves it outside `RESUME`/`RESUMED`.
+  Capacity comes from the client attaching a second carrier, not from a relay
+  rebalancing streams (draft 02 §16.1).
+- **WebTransport always uses one QUIC stream per WTP stream**, with one writer
+  per stream. There is no shared-stream mode (draft 02 §16.2).
+- **One carrier is the default for a session**; the relay keeps and caps more
+  only when a client attaches them (4 by default).
+
+Both defaults are from measurement, not preference. With 64 streams × 256 KiB at
+1% loss and one stream stalled, the stall cost the other 63 nothing measurable
+(−1.7% Node, −3.6% relayd), while a second carrier halved the time (1.94× and
+2.00×), and the stalled-stream-alone control finished at the one-carrier time. On
+WebTransport, 32 streams × 256 KiB through 5% datagram loss showed a 0.0% stall
+cost and every moving stream byte-exact. Raw numbers and method:
+`../bench/README.md`, "Carrier coupling on both relays".
 
 ## Policy parity with the Node relay
 
@@ -269,6 +290,35 @@ same origin, same payload, one thread each. The remaining cost in `relayd` is th
 copy chain — origin read → frame buffer → WebSocket write — plus one task hop per
 burst; the next step would be a vectored write that hands the read buffer to the
 WebSocket without an intermediate copy.
+
+### Published on the CI bench host (2026-12-16)
+
+`.github/workflows/bench.yml`, `ubuntu-latest` (ubuntu-26.04, AMD EPYC 9V74,
+Node 22.23.5), 2026-12-16. Wall rates on a shared runner are a distribution, so
+the per-core claim is the relay process's own CPU time, and trials are
+interleaved. Full conditions in `../bench/README.md`.
+
+| 256 MiB, Rust `wtp` client, 7 trials | Node reference | `relayd` (1 thread) |
+|---|---|---|
+| wall median | 656.4 MiB/s (459–744) | 885.8 MiB/s (370–1414) |
+| MiB per relay-CPU-second | 557 | **1422** (2.55×) |
+| 128 MiB, Node WTP client, 5 trials | 633.7 MiB/s (321–667) | 653.1 MiB/s (607–723) |
+| MiB per relay-CPU-second | 582 | **1422** (2.44×) |
+
+The same workflow's soak, with both relays spawned as separate processes and
+sampled by the same client:
+
+| | Node reference | `relayd` |
+|---|---|---|
+| 1 GiB byte-identical | 3.24 s (316.2 MiB/s) | 4.63 s (221.2 MiB/s) |
+| 100 × 256 KiB, concurrent | 0.36 s | 0.24 s |
+| peak relay RSS | 114.0 MiB | **13.6 MiB** |
+
+The single-stream wall time favours the Node relay through this JS client (the
+client is the ceiling), while the per-core margin and the memory bound are the
+Rust relay's measured advantage. Note the Windows device: `relayd` did not
+complete 100 concurrent streams there, and exited during the 64-stream isolated
+coupling configuration; every Linux run above passes.
 
 ## Datagram policy, as numbers
 
