@@ -9,6 +9,7 @@
 //! takes them back out again, whether they travel as one WebSocket's coalesced
 //! messages or as one WebTransport stream per WTP stream.
 
+mod datagram;
 mod frames;
 pub mod link;
 
@@ -33,6 +34,11 @@ use crate::sched::{Emit, Item, Scheduler};
 use crate::session::{CarrierId, CarrierMsg, CarrierSlot, RecvLedger, Session, Sessions};
 use crate::window::Window;
 
+/// §11.1: the widest `DATAGRAM` header — type and flags, a five-byte stream id
+/// and a five-byte length. A payload bounded by this fits whatever the stream id
+/// or the payload's own varint turns out to be.
+const MAX_FRAME_OVERHEAD: usize = 12;
+
 /// The channels and counters a carrier shares with its session.
 pub struct CarrierChannel {
     pub rx: mpsc::Receiver<CarrierMsg>,
@@ -48,6 +54,14 @@ pub struct Limits {
     pub max_streams: u32,
     pub init_stream_window: u32,
     pub max_frame: u32,
+    /// §11.1: the largest `DATAGRAM` payload this carrier will accept, already
+    /// clamped to what the transport can carry after frame overhead. `0` means
+    /// no datagrams here, which is every `ws` carrier.
+    pub accept_datagram: usize,
+    /// What the peer said it will accept: the other half of §11.1's minimum.
+    pub peer_datagram: usize,
+    /// What the transport can put in one datagram at all, overhead excluded.
+    pub carrier_datagram: usize,
 }
 
 pub struct Conn {
@@ -105,6 +119,9 @@ impl Conn {
                 max_streams: 0,
                 init_stream_window: 0,
                 max_frame: 0,
+                accept_datagram: 0,
+                peer_datagram: 0,
+                carrier_datagram: 0,
             },
             send_window: Arc::new(Window::new(0)),
             recv: Arc::new(Mutex::new(RecvLedger {
@@ -193,6 +210,7 @@ impl Conn {
                 self.on_bind(id);
                 Ok(())
             }
+            Inbound::Datagram(bytes) => self.on_datagram(&bytes).await,
             Inbound::Fault(code, reason) => Err(Fatal::new(code, &reason)),
             Inbound::Closed => Err(Fatal::new(0, "")),
         }
@@ -276,11 +294,31 @@ impl Conn {
             Vec::new()
         };
 
+        // §5.3, §11.1: datagrams need version 2 and a transport that really has
+        // a datagram channel. The number advertised is the payload this relay
+        // accepts and the peer may use, so it is clamped to what the transport
+        // can carry *after* the frame's own header — a datagram that would not
+        // fit is one the sender has to drop, never one the transport fragments.
+        let carrier_datagram = if version >= VERSION_V2 {
+            self.link.datagram_limit().unwrap_or(0)
+        } else {
+            0
+        };
+        let accept_datagram = if carrier_datagram > 0 && self.cfg.max_datagram > 0 {
+            (self.cfg.max_datagram as usize)
+                .min(carrier_datagram.saturating_sub(MAX_FRAME_OVERHEAD))
+        } else {
+            0
+        };
+
         self.version = version;
         self.limits = Limits {
             max_streams: hello.max_streams.min(self.cfg.max_streams),
             init_stream_window: hello.init_stream_window.min(self.cfg.init_stream_window),
             max_frame: self.cfg.max_frame,
+            accept_datagram,
+            peer_datagram: hello.max_datagram as usize,
+            carrier_datagram,
         };
         self.send_window = Arc::new(Window::new(
             hello.init_session_window.min(self.cfg.init_session_window),
@@ -299,11 +337,24 @@ impl Conn {
             init_stream_window: self.cfg.init_stream_window,
             init_session_window: self.cfg.init_session_window,
             max_frame: self.cfg.max_frame,
-            // No datagram path exists in this build — A3 owns UDP associations
-            // and `DATAGRAM` — so `max_datagram` is 0 and carrier value 4 is
-            // never advertised.
-            max_datagram: 0,
-            caps: negotiate::server_caps(version, self.cfg.priority, self.cfg.webtransport),
+            // §4.1, §11: `0` means this carrier accepts no `DATAGRAM` at all,
+            // which is every `ws` carrier and every version-1 handshake.
+            max_datagram: accept_datagram.min(u16::MAX as usize) as u16,
+            caps: negotiate::server_caps(negotiate::Caps {
+                version,
+                priority: self.cfg.priority,
+                webtransport: self.cfg.webtransport,
+                // A ws carrier advertises what the *endpoint* serves, which is
+                // the same promise it already makes with carrier value 3; a
+                // WebTransport carrier advertises only what its own transport
+                // proved it can carry.
+                datagrams: if self.link.kind() == caps::CARRIER_WS {
+                    self.cfg.webtransport && self.cfg.max_datagram > 0
+                } else {
+                    accept_datagram > 0
+                },
+                datagram_channel: accept_datagram > 0,
+            }),
         };
         let encoding = if version >= VERSION_V2 {
             Encoding::V2
@@ -336,6 +387,18 @@ impl Conn {
                 return sent;
             }
             CarrierMsg::Frame(frame) => return self.write(frame).await,
+            // §5.2: a datagram goes out as it is, now, on the datagram channel.
+            // It is not scheduled, not queued behind a stream's bytes and never
+            // retried, so it costs no window and cannot wait.
+            CarrierMsg::Datagram { id, bytes } => {
+                if let Ok(frame) = codec::datagram(id, &bytes) {
+                    // §11.1: a datagram the peer cannot take is dropped by the
+                    // sender, never split.
+                    if bytes.len() <= self.send_datagram_max(id, bytes.len()) {
+                        self.link.write_datagram(Bytes::from(frame));
+                    }
+                }
+            }
             // The origin took these bytes, so the client has earned the credit
             // back. Nothing is granted on arrival, which is what keeps a stream
             // whose socket is slow from costing the carrier memory or progress.
@@ -450,6 +513,17 @@ impl Conn {
             self.sessions.detach(&session, self.id);
         }
         self.link.close().await;
+    }
+
+    /// §11.1: the largest payload this carrier may put in one datagram for
+    /// `id` — the peer's figure, and what the transport can carry after the
+    /// frame's own header. A datagram above it is dropped by the sender.
+    pub fn send_datagram_max(&self, id: u32, len: usize) -> usize {
+        let room = self
+            .limits
+            .carrier_datagram
+            .saturating_sub(codec::datagram_overhead(id, len));
+        self.limits.peer_datagram.min(room)
     }
 
     pub fn limits(&self) -> &Limits {

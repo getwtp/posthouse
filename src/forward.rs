@@ -179,6 +179,9 @@ async fn forward(mut stream: Stream, socket: TcpStream) {
                     Outcome::Continue
                 }
                 Some(StreamCtl::Reset) => break,
+                // A TCP stream is never handed a datagram: §6.5 refuses one at
+                // the carrier, where the stream's protocol is known.
+                Some(StreamCtl::Datagram(_)) => Outcome::Continue,
             },
             read = reader.read(&mut buf), if !fin_sent => match read {
                 Ok(0) => Outcome::Eof,

@@ -12,7 +12,8 @@ use super::{Conn, Fatal};
 use crate::address;
 use crate::codec;
 use crate::forward::{self, Target};
-use crate::session::{CarrierMsg, Lookup, OpenFailure, OpenStream, StreamCtl};
+use crate::session::{CarrierMsg, Lookup, OpenFailure, OpenStream, StreamCtl, StreamKind};
+use crate::udp;
 
 /// §9.3: the ceiling both ledgers share.
 const WINDOW_CEILING: u64 = 0x7fff_ffff;
@@ -63,7 +64,7 @@ impl Conn {
 
     /// A frame that cannot be honoured for one stream: `RESET`, then the stream
     /// is over. The carrier and every other stream survive (§8.3).
-    async fn refuse_stream(&mut self, id: u32, reason: &str) {
+    pub(crate) async fn refuse_stream(&mut self, id: u32, reason: &str) {
         self.sched.close(id);
         self.refuse(id, PROTOCOL_VIOLATION, reason).await;
     }
@@ -71,7 +72,7 @@ impl Conn {
     /// Refuses one stream and ends it, wherever its own channel is (§8.3). The
     /// `RESET` is delivered even when the client's WebTransport stream for it has
     /// not arrived yet, because a refusal routinely beats it there.
-    async fn refuse(&mut self, id: u32, code: u16, reason: &str) {
+    pub(crate) async fn refuse(&mut self, id: u32, code: u16, reason: &str) {
         let reset = Bytes::from(codec::reset(id, code, reason));
         self.write_ctl(id, reset).await;
         self.link.retire(id);
@@ -104,17 +105,30 @@ impl Conn {
             wf::DATAGRAM => {
                 // §5.3: a datagram is never legal on a ws carrier, whatever the
                 // caps say, so the carrier check comes first and the answer is
-                // the same on both versions (§2.4).
+                // the same on both versions (§2.4). A datagram that arrives at
+                // all on a carrier with no datagram channel is over the wire's
+                // own rules, so it is refused here rather than dropped.
                 let reason = if v2 {
                     "no datagram carrier"
                 } else {
                     "v1 has no datagrams"
                 };
-                self.write_ctl(
-                    f.stream,
-                    Bytes::from(codec::reset(f.stream, BLOCKED_BY_POLICY, reason)),
-                )
-                .await;
+                // On a carrier that does carry them, a `DATAGRAM` here is on the
+                // wrong channel: §3.5.1 sends datagrams on the datagram channel
+                // and stream frames on a reliable one, so this is a live stream
+                // being sent the wrong kind of frame (§6.5).
+                let code = if self.limits.accept_datagram > 0 {
+                    PROTOCOL_VIOLATION
+                } else {
+                    BLOCKED_BY_POLICY
+                };
+                let reason = if self.limits.accept_datagram > 0 {
+                    "DATAGRAM on a reliable channel"
+                } else {
+                    reason
+                };
+                self.write_ctl(f.stream, Bytes::from(codec::reset(f.stream, code, reason)))
+                    .await;
                 Ok(())
             }
             wf::RESUME => {
@@ -137,32 +151,67 @@ impl Conn {
         let session = self.session.clone().expect("attached");
         let req = wtp::wire::connect::parse(f.payload)?;
         let id = f.stream;
+        // §6.5: a stream's protocol is fixed here, and every later frame is
+        // judged against it.
+        let is_udp = req.proto == wtp::wire::connect::UDP;
         let limits = OpenStream {
             max_streams: self.limits.max_streams as usize,
             send_window: self.limits.init_stream_window,
             recv_window: self.cfg.init_stream_window,
         };
-        let opened = match session.open_stream(self.id, id, &limits) {
+        let kind = if is_udp {
+            StreamKind::Udp
+        } else {
+            StreamKind::Tcp
+        };
+        let opened = match session.open_stream(self.id, id, &limits, kind) {
             Ok(opened) => opened,
             Err(OpenFailure::Fault(err)) => return Err(Fatal::from(err)),
             Err(OpenFailure::Refused(code, reason)) => {
-                self.refuse(id, code, reason).await;
+                // §6.4: a cap or a rate is `THROTTLED` with a retry hint, so a
+                // client knows an association is worth trying again rather than
+                // that UDP is closed to it.
+                let reason = match code {
+                    THROTTLED => format!("retry-after={} {reason}", self.cfg.udp_retry_after),
+                    _ => reason.to_string(),
+                };
+                self.refuse(id, code, &reason).await;
                 return Ok(());
             }
         };
         self.last_stream.store(id as usize, Ordering::Relaxed);
 
-        if req.proto != wtp::wire::connect::TCP {
+        // §6.4's order: the version first, then the carrier, then the policy on
+        // the destination. Every one of them is a `RESET` on this stream and the
+        // session survives.
+        if req.proto != wtp::wire::connect::TCP && !is_udp {
             session.end_stream(id);
-            let why = if self.version == 1 {
-                "v1 supports tcp only"
-            } else {
-                "no datagram support"
-            };
-            self.refuse(id, BLOCKED_BY_POLICY, why).await;
+            self.refuse(id, BLOCKED_BY_POLICY, "proto must be 1 or 2")
+                .await;
             return Ok(());
         }
-        if !self.cfg.port_allowed(req.port) {
+        if is_udp {
+            if self.version < VERSION_V2 {
+                session.end_stream(id);
+                self.refuse(id, BLOCKED_BY_POLICY, "v1 supports tcp only")
+                    .await;
+                return Ok(());
+            }
+            // §5.3: a carrier that carries no `DATAGRAM` cannot host an
+            // association, so proto = 2 is refused exactly as v1 refuses it.
+            if self.limits.accept_datagram == 0 {
+                session.end_stream(id);
+                self.refuse(id, BLOCKED_BY_POLICY, "no datagram carrier")
+                    .await;
+                return Ok(());
+            }
+            if !self.cfg.udp_port_allowed(req.port) {
+                session.end_stream(id);
+                let reason = format!("udp port {}", req.port);
+                self.refuse(id, BLOCKED_BY_POLICY, &reason).await;
+                return Ok(());
+            }
+        } else if !self.cfg.port_allowed(req.port) {
             session.end_stream(id);
             let reason = format!("port {}", req.port);
             self.refuse(id, BLOCKED_BY_POLICY, &reason).await;
@@ -206,6 +255,20 @@ impl Conn {
             opened.slot.send_window.clone(),
             opened.slot.gate.clone(),
         );
+        if is_udp {
+            tokio::spawn(udp::run(udp::Association {
+                id,
+                carrier: self.id,
+                target,
+                port: req.port,
+                session,
+                carrier_tx: self.carrier_tx.clone(),
+                slot: opened.slot,
+                ctl: opened.ctl,
+                cfg: self.cfg.clone(),
+            }));
+            return Ok(());
+        }
         tokio::spawn(forward::run(forward::Stream {
             id,
             carrier: self.id,
@@ -237,6 +300,14 @@ impl Conn {
             }
             Lookup::Pinned(slot) => slot,
         };
+        // §6.5: a stream's protocol is fixed at CONNECT. `DATA` on an
+        // association is a stream fault — the stream is live, so it is the one
+        // that is reset.
+        if slot.kind == StreamKind::Udp {
+            self.refuse_stream(f.stream, "DATA on a UDP association")
+                .await;
+            return Ok(());
+        }
         if slot.recv_fin.load(Ordering::Relaxed) {
             return Err(Fatal::new(PROTOCOL_VIOLATION, "DATA after FIN"));
         }
@@ -326,6 +397,13 @@ impl Conn {
                 Ok(())
             }
             Lookup::Pinned(slot) => {
+                // §6.5: a datagram is never charged to a window, so a `WINDOW`
+                // for an association is meaningless and is ignored rather than
+                // treated as an error — the tolerance draft 01 gives a `WINDOW`
+                // for a closed stream.
+                if slot.kind == StreamKind::Udp {
+                    return Ok(());
+                }
                 slot.send_window.grant(increment);
                 self.pump().await;
                 Ok(())

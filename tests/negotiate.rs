@@ -4,10 +4,25 @@
 use relayd::codec;
 use relayd::negotiate::{
     advertised_carriers, check_caps, offer_encoding, select_version, server_caps, session_caps_key,
+    Caps,
 };
 use wtp::code;
-use wtp::wire::caps::{Cap, Encoding, CARRIER, CARRIER_WS, PRIORITY, RESOLVE, SESSION_RESUME};
+use wtp::wire::caps::{
+    Cap, Encoding, CARRIER, CARRIER_WS, DATAGRAM_RELIABILITY, PRIORITY, RESOLVE, SESSION_RESUME,
+};
 use wtp::wire::VERSION_V2;
+
+/// What this relay answers when it serves every carrier: WebSocket, WebTransport
+/// and that connection's datagram channel, and it schedules.
+fn caps(version: u16) -> Caps {
+    Caps {
+        version,
+        priority: true,
+        webtransport: true,
+        datagrams: true,
+        datagram_channel: true,
+    }
+}
 
 #[test]
 fn version_selection_is_the_highest_the_server_speaks_at_most_the_clients() {
@@ -30,28 +45,37 @@ fn a_version_offering_hello_is_always_v1_encoded() {
 
 #[test]
 fn the_server_advertises_ws_and_the_capabilities_it_actually_serves() {
-    let v1 = server_caps(1, true, true);
+    let v1 = server_caps(caps(1));
     assert!(v1
         .iter()
         .any(|c| c.id == CARRIER && c.value == [CARRIER_WS]));
     assert!(v1.iter().any(|c| c.id == RESOLVE));
     assert!(!v1.iter().any(|c| c.id == SESSION_RESUME));
 
-    let v2 = server_caps(VERSION_V2, true, false);
+    let v2 = server_caps(Caps {
+        datagrams: false,
+        datagram_channel: false,
+        ..caps(VERSION_V2)
+    });
     assert!(v2.iter().any(|c| c.id == SESSION_RESUME));
     // `stream-resume` is never advertised: RESUME/RESUMED are not implemented.
     assert!(!v2.iter().any(|c| c.id == wtp::wire::caps::STREAM_RESUME));
-    // No datagram carrier exists in this build.
-    assert!(!v2
-        .iter()
-        .any(|c| c.id == wtp::wire::caps::DATAGRAM_RELIABILITY));
+    // Datagrams are a promise about one carrier, so a relay not serving one
+    // must not make it.
+    assert!(!v2.iter().any(|c| c.id == DATAGRAM_RELIABILITY));
     // §3.5: `priority = 1` is advertised only because this build schedules.
     assert!(v2.iter().any(|c| c.id == PRIORITY && c.value == [1]));
     assert!(v1.iter().any(|c| c.id == PRIORITY && c.value == [1]));
     // A relay told not to schedule says so instead of claiming it does.
-    assert!(!server_caps(VERSION_V2, false, false)
-        .iter()
-        .any(|c| c.id == PRIORITY));
+    assert!(!server_caps(Caps {
+        priority: false,
+        webtransport: false,
+        datagrams: false,
+        datagram_channel: false,
+        ..caps(VERSION_V2)
+    })
+    .iter()
+    .any(|c| c.id == PRIORITY));
 }
 
 /// §3.5.1: a v1 peer sees no WebTransport, and a relay serving one says so on
@@ -63,11 +87,60 @@ fn webtransport_is_offered_to_v2_peers_only_and_only_when_served() {
             .any(|c| c.id == CARRIER && c.value == [wtp::wire::caps::CARRIER_WEBTRANSPORT])
     };
     // A v1 peer is offered ws and nothing else, whatever this relay serves.
-    assert!(!webtransport(&server_caps(1, true, true)));
-    assert!(!webtransport(&server_caps(1, false, true)));
+    assert!(!webtransport(&server_caps(caps(1))));
+    assert!(!webtransport(&server_caps(Caps {
+        priority: false,
+        ..caps(1)
+    })));
     // A v2 peer is offered it only when the endpoint is up.
-    assert!(webtransport(&server_caps(VERSION_V2, true, true)));
-    assert!(!webtransport(&server_caps(VERSION_V2, true, false)));
+    assert!(webtransport(&server_caps(Caps {
+        datagrams: false,
+        datagram_channel: false,
+        ..caps(VERSION_V2)
+    })));
+    assert!(!webtransport(&server_caps(Caps {
+        webtransport: false,
+        datagrams: false,
+        datagram_channel: false,
+        ..caps(VERSION_V2)
+    })));
+}
+
+/// §3.5.1, §3.5.2: value 4 and `datagram-reliability` describe one carrier's
+/// datagram channel, so they appear together, only for version 2, and only when
+/// that channel is really there.
+#[test]
+fn the_datagram_capabilities_travel_together_and_only_when_served() {
+    let datagrams = |caps: &[Cap]| {
+        let channel = caps.iter().any(|c| {
+            c.id == CARRIER && c.value == [wtp::wire::caps::CARRIER_WEBTRANSPORT_DATAGRAM]
+        });
+        let reliability = caps.iter().any(|c| c.id == DATAGRAM_RELIABILITY);
+        assert_eq!(
+            channel, reliability,
+            "value 4 and datagram-reliability pair"
+        );
+        channel
+    };
+    assert!(datagrams(&server_caps(caps(VERSION_V2))));
+    assert!(!datagrams(&server_caps(Caps {
+        datagrams: false,
+        datagram_channel: false,
+        ..caps(VERSION_V2)
+    })));
+    // A v1 peer has no capability values at all beyond the v1 ones.
+    assert!(!datagrams(&server_caps(caps(1))));
+
+    // §3.5: `datagram-reliability` describes the carrier whose HELLO carried it,
+    // so it never rides on a carrier that cannot carry a datagram.
+    let ws_answer = server_caps(Caps {
+        datagram_channel: false,
+        ..caps(VERSION_V2)
+    });
+    assert!(ws_answer
+        .iter()
+        .any(|c| c.id == CARRIER && c.value == [wtp::wire::caps::CARRIER_WEBTRANSPORT_DATAGRAM]));
+    assert!(!ws_answer.iter().any(|c| c.id == DATAGRAM_RELIABILITY));
 }
 
 #[test]

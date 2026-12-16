@@ -40,6 +40,29 @@ pub async fn accept_streams(
     }
 }
 
+/// Reads the datagram channel: every QUIC datagram is one whole `DATAGRAM`
+/// frame, so nothing is reassembled and nothing is held (§5.2). A datagram that
+/// arrives while the carrier is busy waits in the carrier's inbound queue; past
+/// that it is dropped, which is what best-effort means.
+pub async fn datagram_reader(connection: Connection, inbound: mpsc::Sender<Inbound>) {
+    loop {
+        match connection.receive_datagram().await {
+            Ok(datagram) => {
+                if inbound
+                    .send(Inbound::Datagram(datagram.payload()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            // The connection ended or the channel errored: the control reader
+            // reports the close, and this task only stops.
+            Err(_) => return,
+        }
+    }
+}
+
 /// Reads the WTP stream id that opens a per-stream stream and parks the stream;
 /// the frames after it belong to the reader the carrier spawns on adoption.
 async fn sink_head(send: SendStream, mut recv: RecvStream, arrived: mpsc::Sender<Arrived>) {

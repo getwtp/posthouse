@@ -7,6 +7,7 @@
 use wtp::frame::{self, Frame as WireFrame};
 use wtp::wire::caps::Encoding;
 use wtp::wire::hello::Hello;
+use wtp::Result as WtpResult;
 use wtp::{Error, Result};
 
 /// The fixed 8-byte preface, first bytes of the stream inside the first binary
@@ -85,6 +86,31 @@ pub fn fin(stream: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(4);
     frame::put_frame(&mut out, frame::FIN, 0, stream, &[]);
     out
+}
+
+/// Bytes a varint spends on `value`: seven bits a byte, little-endian groups.
+pub fn varint_len(mut value: u32) -> usize {
+    let mut len = 1;
+    while value >= 0x80 {
+        value >>= 7;
+        len += 1;
+    }
+    len
+}
+
+/// §11.1: the encoded header of a `DATAGRAM` frame carrying `payload` bytes on
+/// `stream` — type and flags, the stream id varint, the length varint. What a
+/// carrier's real payload limit has to pay for before any datagram fits.
+pub fn datagram_overhead(stream: u32, payload: usize) -> usize {
+    2 + varint_len(stream) + varint_len(payload as u32)
+}
+
+/// One whole `DATAGRAM` frame (§5.1). A zero-length payload is a real zero-length
+/// datagram and is encoded, not skipped (§5.1).
+pub fn datagram(stream: u32, payload: &[u8]) -> WtpResult<Vec<u8>> {
+    let mut out = Vec::with_capacity(payload.len() + datagram_overhead(stream, payload.len()));
+    wtp::wire::datagram::put(&mut out, stream, payload)?;
+    Ok(out)
 }
 
 pub fn reset(stream: u32, code: u16, reason: &str) -> Vec<u8> {

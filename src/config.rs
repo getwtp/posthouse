@@ -61,6 +61,33 @@ pub struct Config {
     /// when the endpoint is listening and never assumed: advertising the carrier
     /// is a promise to accept an attach on it.
     pub webtransport: bool,
+    /// Ports a UDP association may target. Separate from [`Self::allow_ports`]
+    /// on purpose: TCP's list is what a proxy dials, and a UDP allowlist for
+    /// WebRTC or QUIC origins is a different decision (§6.3). `None` allows
+    /// every port.
+    pub udp_ports: Option<Vec<u16>>,
+    /// Largest `DATAGRAM` payload this relay accepts and advertises (§11).
+    /// `0` turns UDP associations off entirely; a carrier clamps it further to
+    /// what its transport can really carry (§11.1).
+    pub max_datagram: u16,
+    /// Live UDP associations one session may hold (§6.3).
+    pub max_udp_associations: usize,
+    /// Datagrams per second one association may send the relay, and its burst.
+    /// Past it the association is reset with `THROTTLED`.
+    pub udp_in_rate: u32,
+    pub udp_in_burst: u32,
+    /// Datagrams per second one session may send the relay across all its
+    /// associations, and its burst.
+    pub udp_session_rate: u32,
+    pub udp_session_burst: u32,
+    /// Datagrams per second the relay will send one association, and its burst.
+    /// This is what stops a fast origin turning an association into an amplifier.
+    pub udp_out_rate: u32,
+    pub udp_out_burst: u32,
+    /// Silent association lifetime, both directions (§6.5).
+    pub udp_idle_timeout: Duration,
+    /// The `retry-after` a `THROTTLED` refusal carries, in seconds (§6.4).
+    pub udp_retry_after: u64,
 }
 
 impl Default for Config {
@@ -83,6 +110,29 @@ impl Default for Config {
             burst_bytes: BURST_BYTES,
             priority: true,
             webtransport: false,
+            // §6.3: 443 only. QUIC and WebRTC deployments opt in to more
+            // explicitly, because every port here is a port a peer can make this
+            // relay send UDP to.
+            udp_ports: Some(vec![443]),
+            max_datagram: 1200,
+            // §6.3's association cap. One page opens a handful (a QUIC origin, a
+            // DNS server, one WebRTC candidate set); 32 is well above that and
+            // far below what would make one session a reflector.
+            max_udp_associations: 32,
+            // A video call is a few hundred datagrams a second each way. 400 is
+            // above any real traffic this relay carries and low enough that a
+            // flood is stopped inside one second, not inside one burst.
+            udp_in_rate: 400,
+            udp_in_burst: 400,
+            udp_session_rate: 2000,
+            udp_session_burst: 2000,
+            udp_out_rate: 800,
+            udp_out_burst: 800,
+            // §6.5's idle timeout. QUIC keepalives are 15 s apart by default, so
+            // 30 s would reap an idle-but-live QUIC association; 60 s matches the
+            // carrier's own idle timeout.
+            udp_idle_timeout: Duration::from_secs(60),
+            udp_retry_after: 1,
         }
     }
 }
@@ -91,6 +141,14 @@ impl Config {
     /// Port policy: the allowlist when one is set, everything otherwise.
     pub fn port_allowed(&self, port: u16) -> bool {
         match &self.allow_ports {
+            None => true,
+            Some(ports) => ports.contains(&port),
+        }
+    }
+
+    /// The UDP port policy, which is its own list (§6.3).
+    pub fn udp_port_allowed(&self, port: u16) -> bool {
+        match &self.udp_ports {
             None => true,
             Some(ports) => ports.contains(&port),
         }

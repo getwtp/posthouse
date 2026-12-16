@@ -15,6 +15,8 @@ use super::proto::{Channel, Outgoing};
 pub enum Inbound {
     Control(Vec<u8>),
     Stream(u32, Vec<u8>),
+    /// One datagram: a whole `DATAGRAM` frame, exactly as it was sent (§5.2).
+    Datagram(Vec<u8>),
 }
 
 pub struct Carrier {
@@ -32,7 +34,15 @@ pub struct Carrier {
 impl Carrier {
     /// Connects and opens the control stream, which is the client's first
     /// bidirectional stream (§3.5.1).
-    pub async fn connect(url: &str, digest: Sha256Digest) -> Result<Self, String> {
+    /// §11.1: what this connection can carry in one datagram, before any frame
+    /// header. `None` means the relay never agreed to datagrams.
+    pub fn datagram_limit(&self) -> Option<usize> {
+        self.connection.max_datagram_size()
+    }
+
+    /// `datagrams` reads the datagram channel as well, which only a client that
+    /// offered one may do.
+    pub async fn connect(url: &str, digest: Sha256Digest, datagrams: bool) -> Result<Self, String> {
         // The relay prints its certificate digest and a client pins it, so the
         // test never needs an insecure "accept anything" mode.
         let config = ClientConfig::builder()
@@ -49,6 +59,11 @@ impl Carrier {
             .map_err(|err| err.to_string())?;
         let (inbox_tx, inbox) = mpsc::channel(64);
         tokio::spawn(read_control(control_recv, inbox_tx.clone()));
+        if datagrams {
+            // §5.2: the datagram channel is its own reader, and a datagram waits
+            // for nothing: it is delivered as one frame or not at all.
+            tokio::spawn(read_datagrams(connection.clone(), inbox_tx.clone()));
+        }
         Ok(Self {
             connection,
             control,
@@ -71,6 +86,10 @@ impl Carrier {
                     .write_all(&item.bytes)
                     .await
                     .map_err(|err| err.to_string())?,
+                Channel::Datagram => self
+                    .connection
+                    .send_datagram(&item.bytes)
+                    .map_err(|err| err.to_string())?,
                 Channel::Stream(id) => {
                     if !self.streams.contains_key(&id) {
                         self.open_stream(id).await?;
@@ -87,7 +106,10 @@ impl Carrier {
         Ok(())
     }
 
-    async fn open_stream(&mut self, id: u32) -> Result<(), String> {
+    /// Opens this stream's own reliable channel. A UDP association has no data
+    /// for it (§3.5.1), but its `RESET` and `FIN` travel there, so the client
+    /// opens it when the association opens rather than on the first frame.
+    pub async fn open_stream(&mut self, id: u32) -> Result<(), String> {
         let (mut send, recv) = self
             .connection
             .open_bi()
@@ -152,6 +174,18 @@ async fn read_control(mut recv: RecvStream, inbox: mpsc::Sender<Inbound>) {
             if inbox.send(Inbound::Control(frames)).await.is_err() {
                 return;
             }
+        }
+    }
+}
+
+async fn read_datagrams(connection: Connection, inbox: mpsc::Sender<Inbound>) {
+    while let Ok(datagram) = connection.receive_datagram().await {
+        if inbox
+            .send(Inbound::Datagram(datagram.payload().to_vec()))
+            .await
+            .is_err()
+        {
+            return;
         }
     }
 }

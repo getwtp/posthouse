@@ -1,9 +1,10 @@
 //! The WebTransport carrier's transport (capability value `3`).
 //!
 //! One connection is one carrier (§8.2). It holds one reliable control stream
-//! carrying stream-0 frames, and one client-opened reliable stream per WTP
-//! stream carrying that stream's data and stream-scoped frames, beginning with
-//! the WTP stream id as a varint (§3.5.1).
+//! carrying stream-0 frames, one client-opened reliable stream per WTP stream
+//! carrying that stream's data and stream-scoped frames, beginning with the WTP
+//! stream id as a varint, and the QUIC datagram channel carrying `DATAGRAM`
+//! frames for UDP associations (§3.5.1 value 4, §5).
 //!
 //! Every adopted stream gets its own writer task, so a stream the client stops
 //! reading blocks that stream's writer and nothing else: the carrier keeps
@@ -22,7 +23,9 @@ use wtp::frame::PREFACE;
 use wtransport::{Connection, SendStream, VarInt};
 
 use self::staging::{Arrived, Parked, Sink, Staging, STREAM_QUEUE};
-use self::tasks::{accept_streams, final_writer, frame_reader, reject, stream_writer};
+use self::tasks::{
+    accept_streams, datagram_reader, final_writer, frame_reader, reject, stream_writer,
+};
 use crate::carrier::link::Inbound;
 
 /// Events the carrier may hold before the readers wait. One per frame batch or
@@ -69,6 +72,10 @@ impl WtLink {
             control_tx,
             max_frame,
         ));
+        // §5: the datagram channel is one more reader. Its payloads are whole
+        // frames of their own, so they need no reassembly and never wait for a
+        // stream to be adopted.
+        tokio::spawn(datagram_reader(connection.clone(), inbound_tx.clone()));
         Self {
             connection,
             control: None,
@@ -139,6 +146,19 @@ impl WtLink {
             return control.write_all(&first).await.is_ok();
         }
         control.write_all(&frame).await.is_ok()
+    }
+
+    /// §11.1: what this connection can really put in one datagram, after QUIC's
+    /// own framing. `None` when the peer never agreed to datagrams at all.
+    pub fn datagram_limit(&self) -> Option<usize> {
+        self.connection.max_datagram_size()
+    }
+
+    /// §5.2: one datagram, sent as it is. QUIC's datagram channel has no queue
+    /// worth waiting on: a full buffer is a datagram that did not go, which is
+    /// what a best-effort carrier means.
+    pub fn write_datagram(&mut self, frame: Bytes) -> bool {
+        self.connection.send_datagram(&frame).is_ok()
     }
 
     /// QUIC holds no write buffer of its own to drain: every write is already on

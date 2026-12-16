@@ -28,21 +28,31 @@ Serves, completely:
 - **TCP streams**: `CONNECT proto = 1`, `DATA`, `FIN`, `WINDOW`, `RESET`,
   `PING`/`PONG`, `GOAWAY`, `RESOLVE`/`RESOLVED`, per-carrier and per-stream flow
   control, half-close, and the misbinding rules of draft 02 §8.3.
+- **UDP associations** (A3, draft 02 §6): `CONNECT proto = 2` opens one
+  connected UDP socket to `host:port` after the same port and egress checks a TCP
+  dial gets, `DATAGRAM` frames carry one datagram each with no fragmentation,
+  retransmission, ordering or `WINDOW` accounting, and the association ends with
+  `FIN`, `RESET` or the idle timeout. Datagrams exist only on the WebTransport
+  carrier: `carrier = 4`, `datagram-reliability` and a non-zero `max_datagram`
+  are advertised only where a datagram channel really exists.
 - **The Node relay's policy**: port allowlist, egress checks against the same
   reserved ranges, per-carrier stream limit, idle timeout, per-IP carrier cap,
-  session byte quota, carrier cap per session, session grace.
+  session byte quota, carrier cap per session, session grace — and, for UDP, its
+  own port allowlist, the association cap, per-association and per-session rates,
+  an outbound rate, and the association idle timeout.
 
 Deliberately **not** here, and not advertised in any capability list:
 
-- UDP associations (A3), `DATAGRAM` (A3), stream resumption (A5), and anything
-  that needs a datagram. `DATAGRAM` is refused with
-  `RESET`/`BLOCKED_BY_POLICY`, `CONNECT proto = 2` with
-  `RESET`/`BLOCKED_BY_POLICY`, and `RESUME` with `ERROR`/`PROTOCOL_VIOLATION`.
+- Stream resumption and multipath (A5). A `RESUME` gets
+  `ERROR`/`PROTOCOL_VIOLATION`, and `stream-resume` is never advertised.
+- On a **WebSocket** carrier, `DATAGRAM` and `CONNECT proto = 2` are refused with
+  `RESET`/`BLOCKED_BY_POLICY` and the session survives — there is no datagram
+  channel on a transport that retransmits everything (§5.3).
   `session-resume` is advertised because the token chain works — including
   across carriers — while `stream-resume` never is, because `RESUME`/`RESUMED`
-  are unimplemented. Carrier value `4` (`webtransport-datagrams`) is never
-  advertised and `max_datagram` stays 0: `DATAGRAM` needs UDP associations, and
-  A3 owns those.
+  are unimplemented. Carrier value `4` (`webtransport-datagrams`) is advertised
+  with `carrier = 3` when the endpoint serves datagrams, and
+  `datagram-reliability` rides only on the carrier that really carries them.
 - Per-destination pacing beyond the scheduler in `sched` (A4's adaptive
   controller), and resumption of any kind (A5).
 - Raw TCP carriers (value `2`), which are reserved by the draft.
@@ -57,6 +67,8 @@ Deliberately **not** here, and not advertised in any capability list:
 | `src/negotiate.rs` | Version selection, caps encoding, caps checks, session caps key. |
 | `src/codec.rs` | Frame builders and message decoding, over `wtp`. |
 | `src/session.rs` | Sessions, the token chain, carrier slots, the stream table. |
+| `src/udp.rs` | One UDP association: a connected socket, both directions, the idle timeout. |
+| `src/rate.rs` | The datagram token bucket — the only bound on a stream with no window. |
 | `src/carrier/` | One carrier: handshake, frame dispatch, idle timeout, over either transport. |
 | `src/carrier/link/` | The transport itself: `ws` (one coalesced WebSocket) and `wt` (a control stream, one stream per WTP stream, one writer per stream). |
 | `src/webtransport.rs` | The QUIC/HTTP-3 endpoint, its TLS identity, and the per-IP cap it shares with the WebSocket listener. |
@@ -174,6 +186,7 @@ cargo test                      # 20: window, address parity, negotiation, vecto
 node test/parity.mjs            # the Node side of the parity table
 node test/interop.mjs           # Rust↔Node, both directions
 node test/webtransport.mjs      # A2's gate on the wire: WebTransport transfer, refusals, a stalled stream under loss
+node test/datagram.mjs          # A3's gate: datagram echo, loss and reorder, oversize, flood caps
 node ../browser/test-webtransport.mjs   # the same gate from a browser (needs Chrome or Edge)
 node test/soak.mjs              # 1 GiB byte-identical, 100 streams, churn
 node bench/throughput.mjs       # Node vs Rust, per core
@@ -195,9 +208,20 @@ Results on a Ryzen 5 5500GT (Windows 11, Node 24):
   stream through a UDP proxy dropping 5% of datagrams both ways (≈690 datagrams
   dropped), with the stalled stream moving none of its 1 MiB back.
 
-- `cargo test`: 20 passed — every frame in `spec/vectors.json` decodes through
-  this crate's codec, the v2 `HELLO` and caps vectors round-trip, and the address
-  table matches.
+- `test/datagram.mjs`: 12 checks — datagram echo boundary-exact over 300
+  datagrams of every size from zero to 1024 bytes, 200 of 200 one for one
+  lossless, 0 boundary errors and no `RESET`/`ERROR` through a proxy dropping 5%
+  and reordering 30% of packets, an oversize datagram dropped by the sender and
+  by the relay (never split), `proto = 2` and `DATAGRAM` refused with `0x0104` on
+  a ws carrier and to a v1 peer with the session alive, a flood at 50/s
+  `THROTTLED` with `retry-after`, the association cap, the UDP port allowlist,
+  the idle timeout as `DEST_TIMEOUT`, and `DATA` on an association and
+  `DATAGRAM` on a TCP stream each resetting only that stream with `0x0001`.
+
+- `cargo test`: 39 passed — every frame in `spec/vectors.json` decodes through
+  this crate's codec, the v2 `HELLO` and caps vectors round-trip, the address
+  table matches, the caps list pairs value 4 with `datagram-reliability`, and the
+  datagram rate bucket spends its burst before its rate.
 - `test/interop.mjs`: 8 checks — v1 and v2 clients byte-identical through the
   Rust relay (64 KiB and 200 KiB), `DATAGRAM` refused with the session alive,
   `RESUME` refused, token reattach and rotation, an unknown `required` capability
@@ -221,6 +245,27 @@ same origin, same payload, one thread each. The remaining cost in `relayd` is th
 copy chain — origin read → frame buffer → WebSocket write — plus one task hop per
 burst; the next step would be a vectored write that hands the read buffer to the
 WebSocket without an intermediate copy.
+
+## Datagram policy, as numbers
+
+All of it is policy, none of it is negotiated (draft 02 §6.3, §13). The defaults:
+
+| Knob | Default | Why |
+|---|---|---|
+| `udp_ports` | `443` | One port a peer can make this relay send UDP to, and the one QUIC origins use. A deployment that needs WebRTC or a resolver opts in explicitly. |
+| `max_datagram` | 1200 | §11's v2 default, and below any plausible path MTU, so nothing the sender accepted gets fragmented below us. Clamped further to the carrier's real payload minus the frame header (§11.1). |
+| `max_udp_associations` | 32 per session | A page opens a handful; 32 is far below what would make one session a reflector. |
+| `udp_in_rate` / `udp_in_burst` | 400/s, 400 | Above any real call, low enough that a flood is stopped inside one second. Past it: `RESET`/`THROTTLED` with `retry-after`. |
+| `udp_session_rate` / `udp_session_burst` | 2000/s, 2000 | The same bound across every association of one session. |
+| `udp_out_rate` / `udp_out_burst` | 800/s, 800 | What a fast origin may make the relay do; past it the reply is dropped, because a reply is best effort. |
+| `udp_idle_timeout` | 60 s | Matches the carrier's idle timeout. A silent association is `RESET` with `DEST_TIMEOUT`. |
+| `udp_retry_after` | 1 s | Travels in `reason` as `retry-after=1`. |
+
+The socket is **connected**, which is what makes an association not a reflector:
+the kernel drops anything from an address that is not the one dialled, so a
+spoofed source cannot get a reply forwarded to it. Inbound overload is dropped at
+the carrier — the datagram is never queued — and only a peer that keeps going past
+its rate loses the association.
 
 ## Design notes
 
@@ -264,6 +309,12 @@ WebSocket without an intermediate copy.
   dropped. Without that, a transfer that outlives one stream window stalls, which
   is exactly what a 512 KiB transfer through a 256 KiB window did before this
   was fixed.
+- **Datagrams are the one path with no window.** `DATAGRAM` is not charged to
+  either ledger, never produces `WINDOW`, and is written the moment an
+  association's socket hands it up: no scheduler, no queue, no retry. What bounds
+  it is `rate.rs` (per association and per session) and the association cap, and
+  what makes it safe is that the socket is connected and its destination passed
+  the same egress gate a TCP dial does.
 - **One `ERROR` is not lost to the close that follows it.** A QUIC
   `CONNECTION_CLOSE` abandons whatever is still buffered on a stream, so a
   carrier that fails finishes its control stream and gives it 150 ms before

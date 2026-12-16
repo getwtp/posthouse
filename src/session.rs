@@ -19,6 +19,7 @@ use wtp::{code, Error};
 use crate::config::Config;
 use crate::negotiate::{advertised_carriers, session_caps_key};
 use crate::pool::Reusable;
+use crate::rate::Bucket;
 use crate::sched::Gate;
 use crate::window::Window;
 
@@ -29,6 +30,9 @@ pub type StreamId = u32;
 #[derive(Debug)]
 pub enum StreamCtl {
     Data(Reusable),
+    /// Exactly one datagram for a UDP association (§5.2): the boundary is the
+    /// payload, and nothing joins it to a neighbour.
+    Datagram(Bytes),
     Fin,
     Reset,
 }
@@ -58,6 +62,13 @@ pub enum CarrierMsg {
     },
     /// A frame for this carrier that no stream owns, such as `RESOLVED`.
     Frame(Vec<u8>),
+    /// One datagram from a UDP association, to be sent as a `DATAGRAM` frame at
+    /// once: datagrams are never scheduled, retransmitted or charged to a
+    /// window (§5.2).
+    Datagram {
+        id: u32,
+        bytes: Bytes,
+    },
     /// Bytes handed to the origin socket, which is what earns the client its
     /// next `WINDOW`: credit follows delivery to the origin, never arrival
     /// (draft 01 §7).
@@ -99,11 +110,21 @@ impl RecvLedger {
     }
 }
 
+/// A stream's protocol is fixed at `CONNECT` and never changes (§6.5).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StreamKind {
+    /// `proto = 1`: `DATA`, ordered and windowed.
+    Tcp,
+    /// `proto = 2`: one connected UDP association, `DATAGRAM` only.
+    Udp,
+}
+
 /// One stream, as the session holds it: the carrier it is pinned to and the
 /// handles a frame for it needs.
 #[derive(Clone)]
 pub struct StreamSlot {
     pub carrier: CarrierId,
+    pub kind: StreamKind,
     /// Unbounded on purpose: the carrier must never wait on one stream's
     /// socket task, or a stream the origin is slow to read stalls every other
     /// stream's bytes behind it. What bounds this queue is the receive window —
@@ -119,6 +140,9 @@ pub struct StreamSlot {
     /// This stream's bounded outbound queue: the task parks when it is full, so a
     /// client that stops reading costs one queue and not the carrier's memory.
     pub gate: Arc<Gate>,
+    /// What this association may still send the relay (draft 02 §13). A UDP
+    /// association has no window, so this is the whole bound on its inbound rate.
+    pub ingress: Arc<Mutex<Bucket>>,
 }
 
 /// One carrier, as the session holds it: where its frames go and the last id it
@@ -151,6 +175,9 @@ struct Inner {
     bytes_out: u64,
     closed: bool,
     generation: u64,
+    /// What this session's UDP associations may still send the relay, all of
+    /// them together (§6.3).
+    udp_ingress: Bucket,
 }
 
 pub struct Session {
@@ -191,6 +218,7 @@ pub enum Lookup {
 
 impl Session {
     fn new(id: u64, ip: IpAddr, version: u16, cfg: Arc<Config>) -> Self {
+        let udp_ingress = Bucket::new(cfg.udp_session_rate, cfg.udp_session_burst);
         Self {
             id,
             ip,
@@ -206,6 +234,7 @@ impl Session {
                 bytes_out: 0,
                 closed: false,
                 generation: 0,
+                udp_ingress,
             }),
         }
     }
@@ -280,6 +309,7 @@ impl Session {
         carrier: CarrierId,
         id: StreamId,
         limits: &OpenStream,
+        kind: StreamKind,
     ) -> std::result::Result<Opened, OpenFailure> {
         if id == 0 {
             return Err(OpenFailure::Fault(Error::protocol("CONNECT on stream 0")));
@@ -300,9 +330,26 @@ impl Session {
         if count >= limits.max_streams {
             return Err(OpenFailure::Refused(code::STREAM_LIMIT, "too many streams"));
         }
+        // §6.3: the association cap is the session's, not the carrier's, because
+        // a session can hold several carriers and every one of them could open
+        // UDP sockets.
+        if kind == StreamKind::Udp {
+            let udp = inner
+                .streams
+                .values()
+                .filter(|s| s.kind == StreamKind::Udp)
+                .count();
+            if udp >= self.cfg.max_udp_associations {
+                return Err(OpenFailure::Refused(
+                    code::THROTTLED,
+                    "association cap reached",
+                ));
+            }
+        }
         let (ctl, rx) = mpsc::unbounded_channel();
         let slot = StreamSlot {
             carrier,
+            kind,
             ctl,
             send_window: Arc::new(Window::new(limits.send_window)),
             recv: Arc::new(Mutex::new(RecvLedger {
@@ -313,12 +360,26 @@ impl Session {
             bytes_out: Arc::new(AtomicU64::new(0)),
             recv_fin: Arc::new(AtomicBool::new(false)),
             gate: Gate::new(),
+            ingress: Arc::new(Mutex::new(Bucket::new(
+                self.cfg.udp_in_rate,
+                self.cfg.udp_in_burst,
+            ))),
         };
         if let Some(c) = inner.carriers.get(&carrier) {
             c.streams.fetch_add(1, Ordering::Relaxed);
         }
         inner.streams.insert(id, slot.clone());
         Ok(Opened { ctl: rx, slot })
+    }
+
+    /// §6.3, §13: one inbound datagram, charged to its association and to the
+    /// session. `false` means this peer is over its rate: the datagram is
+    /// dropped and the association is the one that pays for it.
+    pub fn allow_datagram(&self, slot: &StreamSlot) -> bool {
+        if !slot.ingress.lock().expect("bucket").take() {
+            return false;
+        }
+        self.inner.lock().expect("session").udp_ingress.take()
     }
 
     /// A frame named this stream: is it this carrier's to touch (§8.3)?

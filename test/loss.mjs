@@ -8,11 +8,13 @@
 import dgram from "node:dgram";
 
 /// Starts a lossy link in front of `target` and resolves with the port a client
-/// connects to. `drop` is a fraction, 0..1, applied to each direction.
-export function lossyLink({ target, drop = 0.05, seed = 7 }) {
+/// connects to. `drop` and `reorder` are fractions, 0..1, applied to each
+/// direction; `reorder` holds a packet back so the next one overtakes it, which
+/// is what a multipath or a heavily loaded queue does to datagrams.
+export function lossyLink({ target, drop = 0.05, reorder = 0, seed = 7 }) {
   const front = dgram.createSocket("udp4");
   const upstreams = new Map();
-  const stats = { sent: 0, dropped: 0, returned: 0 };
+  const stats = { sent: 0, dropped: 0, returned: 0, reordered: 0 };
 
   let state = seed;
   const coin = () => {
@@ -26,6 +28,20 @@ export function lossyLink({ target, drop = 0.05, seed = 7 }) {
     }
     return true;
   };
+  const swaps = () => {
+    if (reorder > 0 && coin() < reorder) {
+      stats.reordered += 1;
+      return true;
+    }
+    return false;
+  };
+  // A held packet per direction: the next one is sent first, then this one.
+  const held = { up: null, down: null };
+  const release = (socket, direction, send) => {
+    const queued = held[direction];
+    held[direction] = null;
+    if (queued) send(socket, queued);
+  };
 
   front.on("message", (packet, from) => {
     const key = `${from.address}:${from.port}`;
@@ -35,7 +51,15 @@ export function lossyLink({ target, drop = 0.05, seed = 7 }) {
       up.on("message", (reply) => {
         if (!keep()) return;
         stats.returned += 1;
-        front.send(reply, from.port, from.address);
+        const send = (socket, packet) => socket.send(packet, from.port, from.address);
+        if (swaps()) {
+          const queued = held.down;
+          held.down = reply;
+          if (queued) send(front, queued);
+          return;
+        }
+        send(front, reply);
+        release(front, "down", send);
       });
       up.on("error", () => {});
       up.bind(0, "127.0.0.1");
@@ -43,7 +67,15 @@ export function lossyLink({ target, drop = 0.05, seed = 7 }) {
     }
     if (!keep()) return;
     stats.sent += 1;
-    up.send(packet, target.port, target.host);
+    const send = (socket, body) => socket.send(body, target.port, target.host);
+    if (swaps()) {
+      const queued = held.up;
+      held.up = packet;
+      if (queued) send(up, queued);
+      return;
+    }
+    send(up, packet);
+    release(up, "up", send);
   });
   front.on("error", () => {});
 

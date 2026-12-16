@@ -1,4 +1,5 @@
-//! `relayd [--port=N] [--host=ADDR] [--allow-private] [--ports=443,80|any] …`
+//! `relayd [--port=N] [--host=ADDR] [--allow-private] [--ports=443,80|any]
+//!         [--wt-port=N] [--udp-ports=443|any] [--max-datagram=1200] …`
 //!
 //! The listener prints the address it bound, so a harness can start it on port 0
 //! and read the real number back. With `--wt-port` it also serves WebTransport
@@ -45,6 +46,37 @@ fn main() {
     if let Some(value) = flag("max-conn-per-ip").and_then(|v| v.parse().ok()) {
         cfg.max_connections_per_ip = value;
     }
+    // A3's policy knobs, so the gate can drive the bounds instead of trusting
+    // them: the UDP port allowlist, the accepted datagram size, the association
+    // cap, the rates and the idle timeout.
+    if let Some(ports) = flag("udp-ports") {
+        cfg.udp_ports = if ports == "any" {
+            None
+        } else {
+            Some(ports.split(',').filter_map(|p| p.parse().ok()).collect())
+        };
+    }
+    if let Some(value) = flag("max-datagram").and_then(|v| v.parse().ok()) {
+        cfg.max_datagram = value;
+    }
+    if let Some(value) = flag("max-udp").and_then(|v| v.parse().ok()) {
+        cfg.max_udp_associations = value;
+    }
+    if let Some(value) = flag("udp-rate").and_then(|v| v.parse().ok()) {
+        cfg.udp_in_rate = value;
+        cfg.udp_in_burst = value;
+    }
+    if let Some(value) = flag("udp-session-rate").and_then(|v| v.parse().ok()) {
+        cfg.udp_session_rate = value;
+        cfg.udp_session_burst = value;
+    }
+    if let Some(value) = flag("udp-out-rate").and_then(|v| v.parse().ok()) {
+        cfg.udp_out_rate = value;
+        cfg.udp_out_burst = value;
+    }
+    if let Some(value) = flag("udp-idle-ms").and_then(|v| v.parse().ok()) {
+        cfg.udp_idle_timeout = Duration::from_millis(value);
+    }
     let port: u16 = flag("port").and_then(|v| v.parse().ok()).unwrap_or(8081);
     let host = flag("host").unwrap_or_else(|| "127.0.0.1".to_string());
     let threads: usize = flag("threads").and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -66,7 +98,7 @@ fn main() {
         let bound = listener.local_addr().expect("local address");
         println!("relayd listening on {bound}");
         println!(
-            "relayd policy ports={} private={} max_streams={} idle_ms={}",
+            "relayd policy ports={} private={} max_streams={} idle_ms={} udp_ports={} max_datagram={} max_udp={} udp_rate={} udp_out_rate={} udp_idle_ms={}",
             match &cfg.allow_ports {
                 None => "any".to_string(),
                 Some(ports) => ports
@@ -77,7 +109,20 @@ fn main() {
             },
             cfg.allow_private,
             cfg.max_streams,
-            cfg.idle_timeout.as_millis()
+            cfg.idle_timeout.as_millis(),
+            match &cfg.udp_ports {
+                None => "any".to_string(),
+                Some(ports) => ports
+                    .iter()
+                    .map(|p| p.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            },
+            cfg.max_datagram,
+            cfg.max_udp_associations,
+            cfg.udp_in_rate,
+            cfg.udp_out_rate,
+            cfg.udp_idle_timeout.as_millis()
         );
 
         let shared = Shared::new(cfg);

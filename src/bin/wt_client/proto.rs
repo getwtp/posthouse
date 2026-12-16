@@ -10,9 +10,23 @@ use std::collections::{BTreeMap, VecDeque};
 
 use wtp::frame::{self as wf, FIN_FLAG};
 use wtp::wire::caps::{Encoding, CARRIER, CARRIER_WS};
-use wtp::wire::connect::{self, ConnectOpts, TCP};
+use wtp::wire::connect::{self, ConnectOpts, TCP, UDP};
 use wtp::wire::hello::{self, Hello};
 use wtp::{code, Error, Result, VERSION_MAX};
+
+/// §11.1: the header of a `DATAGRAM` frame — type and flags, the stream id and
+/// the length, both varints.
+fn header_len(stream: u32, payload: usize) -> usize {
+    let varint = |mut value: u32| {
+        let mut len = 1;
+        while value >= 0x80 {
+            value >>= 7;
+            len += 1;
+        }
+        len
+    };
+    2 + varint(stream) + varint(payload as u32)
+}
 
 /// The largest `DATA` payload this client writes, matching the relay's frame cap.
 pub const CHUNK: usize = 64 * 1024;
@@ -24,7 +38,9 @@ pub const CAP_PRIORITY: u8 = wtp::wire::caps::PRIORITY;
 pub const CAP_RESOLVE: u8 = wtp::wire::caps::RESOLVE;
 pub const CAP_SESSION_RESUME: u8 = wtp::wire::caps::SESSION_RESUME;
 pub const CAP_STREAM_RESUME: u8 = wtp::wire::caps::STREAM_RESUME;
+pub const CAP_DATAGRAM_RELIABILITY: u8 = wtp::wire::caps::DATAGRAM_RELIABILITY;
 pub const CARRIER_WEBTRANSPORT: u8 = wtp::wire::caps::CARRIER_WEBTRANSPORT;
+pub const CARRIER_WEBTRANSPORT_DATAGRAM: u8 = wtp::wire::caps::CARRIER_WEBTRANSPORT_DATAGRAM;
 
 /// One capability entry as the relay sent it.
 pub use wtp::wire::caps::Cap as Capability;
@@ -35,6 +51,9 @@ pub use wtp::wire::caps::Cap as Capability;
 pub enum Channel {
     Control,
     Stream(u32),
+    /// §3.5.1: the UNRELIABLE datagram channel, which carries `DATAGRAM` frames
+    /// and nothing else.
+    Datagram,
 }
 
 pub struct Outgoing {
@@ -51,6 +70,10 @@ pub struct Offer {
     /// session token was answered with version 2 already, so it carries flags.
     pub v2_caps: bool,
     pub session: Vec<u8>,
+    /// §4.1: the largest `DATAGRAM` payload this client accepts, `0` for none. A
+    /// client that offers datagrams advertises carrier value 4 and
+    /// `datagram-reliability` with it (§3.5.1, §3.5.2).
+    pub max_datagram: u16,
 }
 
 impl Offer {
@@ -59,8 +82,26 @@ impl Offer {
         for value in &self.carriers {
             caps.push(Capability::new(CARRIER, false, &[*value]));
         }
+        if self.max_datagram > 0 {
+            caps.push(Capability::new(CAP_DATAGRAM_RELIABILITY, false, &[0]));
+        }
         caps
     }
+}
+
+/// One UDP association as this client sees it: what it sent, what came back, and
+/// the datagrams themselves, so a test can check every boundary.
+#[derive(Default)]
+pub struct Association {
+    pub sent: usize,
+    pub received: usize,
+    /// Every payload the relay sent back, in arrival order.
+    pub payloads: Vec<Vec<u8>>,
+    /// Datagrams this client refused to send because they did not fit (§11.1).
+    pub oversize_dropped: usize,
+    /// The last `RESET` the relay sent for this association, if any.
+    pub reset: Option<u16>,
+    pub reason: Option<String>,
 }
 
 struct Stream {
@@ -105,7 +146,15 @@ pub struct Client {
     inbuf: Vec<u8>,
     out: Vec<Outgoing>,
     streams: BTreeMap<u32, Stream>,
+    udp: BTreeMap<u32, Association>,
     next_stream: u32,
+    /// §11.1: what the transport can carry in one datagram, set by the carrier.
+    carrier_datagram: usize,
+    /// §4.1: what the relay said it accepts.
+    pub max_datagram: usize,
+    /// Sends past the advertised maximum on purpose, so the relay's own drop can
+    /// be tested rather than the sender's.
+    pub ignore_datagram_max: bool,
 }
 
 impl Client {
@@ -131,7 +180,11 @@ impl Client {
             inbuf: Vec::new(),
             out: Vec::new(),
             streams: BTreeMap::new(),
+            udp: BTreeMap::new(),
             next_stream: first.max(1),
+            carrier_datagram: 0,
+            max_datagram: 0,
+            ignore_datagram_max: false,
             offer,
         };
         client.queue_hello()?;
@@ -147,7 +200,7 @@ impl Client {
             init_stream_window: 262_144,
             init_session_window: self.recv_session,
             max_frame: self.max_frame,
-            max_datagram: 0,
+            max_datagram: self.offer.max_datagram,
             caps: self.offer.caps(),
         };
         let payload = hello::encode(&hello, self.encoding)?;
@@ -272,8 +325,15 @@ impl Client {
             wf::RESET => {
                 let mut at = 0usize;
                 let reset = wf::get_u16(f.payload, &mut at)?;
+                let reason = wf::get_string(f.payload, &mut at).unwrap_or_default();
                 if let Some(stream) = self.streams.get_mut(&f.stream) {
                     stream.reset = Some(reset);
+                }
+                // A refusal for an association arrives on that association's own
+                // reliable channel, and the datagram path has to see it too.
+                if let Some(association) = self.udp.get_mut(&f.stream) {
+                    association.reset = Some(reset);
+                    association.reason = Some(reason);
                 }
                 Ok(())
             }
@@ -282,6 +342,15 @@ impl Client {
                 let error = wf::get_u16(f.payload, &mut at)?;
                 let reason = wf::get_string(f.payload, &mut at).unwrap_or_default();
                 self.error = Some((error, reason));
+                Ok(())
+            }
+            wf::DATAGRAM => {
+                // §5.2: one frame, one datagram, delivered whole. Nothing is
+                // charged to a window and no `WINDOW` is owed for it.
+                if let Some(association) = self.udp.get_mut(&f.stream) {
+                    association.received += 1;
+                    association.payloads.push(f.payload.to_vec());
+                }
                 Ok(())
             }
             wf::GOAWAY => {
@@ -307,6 +376,7 @@ impl Client {
         self.version = hello.version.min(VERSION_MAX);
         self.caps = hello.caps.clone();
         self.max_frame = hello.max_frame;
+        self.max_datagram = hello.max_datagram as usize;
         self.send_session = hello.init_session_window;
         self.ready = true;
         Ok(())
@@ -324,6 +394,86 @@ impl Client {
         });
         self.streams.insert(id, Stream::new(262_144, 262_144));
         Ok(id)
+    }
+
+    /// §6.1: `proto = 2` opens one connected UDP association to `host:port`.
+    pub fn open_udp(&mut self, host: &str, port: u16) -> Result<u32> {
+        let id = self.next_stream;
+        self.next_stream += 1;
+        let payload = connect::encode(UDP, host, port, &ConnectOpts::default())?;
+        let mut bytes = Vec::new();
+        wf::put_frame(&mut bytes, wf::CONNECT, 0, id, &payload);
+        self.out.push(Outgoing {
+            channel: Channel::Control,
+            bytes,
+        });
+        self.udp.insert(id, Association::default());
+        Ok(id)
+    }
+
+    pub fn set_carrier_datagram(&mut self, limit: usize) {
+        self.carrier_datagram = limit;
+    }
+
+    /// §5.2 says the sender drops what does not fit. This makes the client not
+    /// do that, which is the only way to see the receiver's own drop.
+    pub fn send_oversize(&mut self) {
+        self.ignore_datagram_max = true;
+    }
+
+    /// §11.1: the largest payload this client may put in one datagram for `id`:
+    /// the relay's figure, and what the carrier can carry after the frame header.
+    pub fn datagram_max(&self, id: u32) -> usize {
+        let header = header_len(id, self.max_datagram);
+        let room = self.carrier_datagram.saturating_sub(header);
+        self.max_datagram.min(room)
+    }
+
+    /// One datagram, sent as one `DATAGRAM` frame on the unreliable channel. A
+    /// payload that does not fit is dropped here, by the sender, exactly as §5.2
+    /// says — never split, never moved onto a reliable stream.
+    pub fn datagram(&mut self, id: u32, payload: &[u8]) -> Result<usize> {
+        if !self.ignore_datagram_max && payload.len() > self.datagram_max(id) {
+            if let Some(association) = self.udp.get_mut(&id) {
+                association.oversize_dropped += 1;
+            }
+            return Ok(0);
+        }
+        let mut bytes = Vec::with_capacity(payload.len() + 8);
+        wtp::wire::datagram::put(&mut bytes, id, payload)?;
+        self.out.push(Outgoing {
+            channel: Channel::Datagram,
+            bytes,
+        });
+        if let Some(association) = self.udp.get_mut(&id) {
+            association.sent += 1;
+        }
+        Ok(payload.len())
+    }
+
+    /// §6.5: `DATA` on an association is a violation, and this is how a test
+    /// sends one on purpose.
+    pub fn misuse_data(&mut self, id: u32) {
+        let mut bytes = Vec::new();
+        wf::put_frame(&mut bytes, wf::DATA, 0, id, b"wrong kind of frame");
+        self.out.push(Outgoing {
+            channel: Channel::Stream(id),
+            bytes,
+        });
+    }
+
+    /// §6.5 the other way: a `DATAGRAM` for a stream that is not an association.
+    pub fn misuse_datagram(&mut self, id: u32) {
+        let mut bytes = Vec::new();
+        wf::put_frame(&mut bytes, wf::DATAGRAM, 0, id, b"wrong stream kind");
+        self.out.push(Outgoing {
+            channel: Channel::Datagram,
+            bytes,
+        });
+    }
+
+    pub fn association(&self, id: u32) -> Option<&Association> {
+        self.udp.get(&id)
     }
 
     /// Writes as much of `data` as both windows allow, in one `DATA` frame.

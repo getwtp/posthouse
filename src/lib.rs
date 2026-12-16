@@ -5,8 +5,11 @@
 //! WebTransport carrier, enforces the same destination and quota policy as the
 //! Node reference in `relay/src/`, and holds bounded memory per session.
 //! Priorities and per-destination pacing are implemented in `sched` and
-//! advertised as `priority = 1`; datagrams (A3), resumption and multipath (A5)
-//! are later milestones and are neither implemented nor advertised here.
+//! advertised as `priority = 1`. UDP associations and `DATAGRAM` (A3) live in
+//! `udp` and are advertised only on a carrier that really carries them —
+//! `carrier = 4`, `datagram-reliability` and a non-zero `max_datagram` — which
+//! in practice means the WebTransport carrier. Resumption and multipath (A5) are
+//! later milestones and are neither implemented nor advertised here.
 //!
 //! The wire belongs to `wtp`: every frame this crate writes or reads goes through
 //! `wtp::frame` and `wtp::wire`, so the relay cannot drift from the vectors the
@@ -21,9 +24,11 @@ pub mod config;
 pub mod forward;
 pub mod negotiate;
 pub mod pool;
+pub mod rate;
 pub mod sched;
 pub mod server;
 pub mod session;
+pub mod udp;
 pub mod webtransport;
 pub mod window;
 

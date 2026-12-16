@@ -160,7 +160,9 @@ try {
       .map((cap) => [...cap.value])
       .flat()
       .sort();
-    assert.deepEqual(carriers, [1, 3], "a v2 peer is offered both carriers");
+    // A3 adds the datagram channel of the same WebTransport connection (§3.5.1
+    // value 4), so a v2 peer sees all three.
+    assert.deepEqual(carriers, [1, 3, 4], "a v2 peer is offered every carrier");
     v2.close();
     ok("a v1 peer sees no WebTransport, a v2 peer sees both carriers");
   }

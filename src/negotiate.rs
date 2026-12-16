@@ -34,35 +34,70 @@ pub fn offer_encoding(version: u16, session_empty: bool) -> Encoding {
     }
 }
 
-/// What this relay advertises. `carrier` and `resolve` are what a v1 client
-/// already sees; `session-resume` is the one v2 feature this build serves,
-/// because a session survives the carriers it is attached through (§8.4).
-/// `stream-resume` is deliberately absent: `RESUME`/`RESUMED` are not
+/// What this relay advertises, and about which carrier.
+///
+/// `webtransport` and `datagrams` are the two carriers this relay serves beyond
+/// `ws`, and they are advertised from every v2 carrier because `carrier` is
+/// session-scoped: a client reads the list to decide what to attach next (§3.5.2).
+/// `datagram_channel` is different — `datagram-reliability` describes *this*
+/// carrier, so it is only ever set on a carrier that really carries `DATAGRAM`
+/// frames (§3.5, §5.3).
+#[derive(Clone, Copy, Debug)]
+pub struct Caps {
+    pub version: u16,
+    /// `priority = 1`: this relay schedules by `weight` and `parent`.
+    pub priority: bool,
+    /// Carrier value 3, when a WebTransport endpoint is listening.
+    pub webtransport: bool,
+    /// Carrier value 4: that endpoint's unreliable datagram channel.
+    pub datagrams: bool,
+    /// This carrier carries datagrams itself.
+    pub datagram_channel: bool,
+}
+
+/// §3.5's registry as this relay answers it. `carrier` and `resolve` are what a
+/// v1 client already sees; `session-resume` is the one v2 feature this build
+/// serves, because a session survives the carriers it is attached through
+/// (§8.4). `stream-resume` is deliberately absent: `RESUME`/`RESUMED` are not
 /// implemented, so advertising it would promise a stream survives a carrier
 /// change and then drop it.
-///
-/// `webtransport` repeats `carrier` with value 3 and only when this build is
-/// serving one and the selected version has carriers at all (§3.5.1): a v1 peer
-/// sees no WebTransport, and a relay without the endpoint never claims it.
-/// Value 4 is never advertised, because `DATAGRAM` needs A3's UDP associations.
-pub fn server_caps(version: u16, priority: bool, webtransport: bool) -> Vec<Cap> {
+/// §3.5's registry as this relay answers it. `carrier` and `resolve` are what a
+/// v1 client already sees; `session-resume` is the one v2 feature this build
+/// serves, because a session survives the carriers it is attached through
+/// (§8.4). `stream-resume` is deliberately absent: `RESUME`/`RESUMED` are not
+/// implemented, so advertising it would promise a stream survives a carrier
+/// change and then drop it.
+pub fn server_caps(caps: Caps) -> Vec<Cap> {
+    let v2 = caps.version >= VERSION_V2;
     let mut out = vec![
         Cap::new(caps::CARRIER, false, &[caps::CARRIER_WS]),
         Cap::new(caps::RESOLVE, false, &[]),
     ];
-    if webtransport && version >= VERSION_V2 {
+    if caps.webtransport && v2 {
         out.push(Cap::new(
             caps::CARRIER,
             false,
             &[caps::CARRIER_WEBTRANSPORT],
         ));
     }
+    if caps.datagrams && v2 {
+        out.push(Cap::new(
+            caps::CARRIER,
+            false,
+            &[caps::CARRIER_WEBTRANSPORT_DATAGRAM],
+        ));
+    }
+    if caps.datagram_channel && v2 {
+        // §3.5.2: value 0 is best effort — may be lost, duplicated or reordered,
+        // and no error on loss. That is the only class v2 defines.
+        out.push(Cap::new(caps::DATAGRAM_RELIABILITY, false, &[0]));
+    }
     // §3.5: `priority = 1` means `weight` and `parent` are scheduled by, so only
     // a relay that has a scheduler advertises it.
-    if priority {
+    if caps.priority {
         out.push(Cap::new(caps::PRIORITY, false, &[1]));
     }
-    if version >= VERSION_V2 {
+    if v2 {
         out.push(Cap::new(caps::SESSION_RESUME, false, &[]));
     }
     out

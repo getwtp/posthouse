@@ -36,6 +36,10 @@ pub enum Inbound {
     /// adopts it when the stream is one of its own; when the `CONNECT` is still
     /// on its way it stays parked until it is.
     Bind(u32),
+    /// One WebTransport datagram: one whole `DATAGRAM` frame, boundary intact
+    /// (§5.2). Unreliable by nature, so it is delivered as it arrives and never
+    /// held for a stream.
+    Datagram(Bytes),
     /// The transport failed: `ERROR` with this code, then close.
     Fault(u16, String),
     /// The transport ended.
@@ -77,6 +81,26 @@ impl Link {
         match self {
             Link::Ws(link) => link.flush().await,
             Link::Wt(link) => link.flush().await,
+        }
+    }
+
+    /// §5.3, §11.1: the largest datagram this carrier can really carry, or
+    /// `None` when it carries none at all. A `ws` carrier always answers `None`:
+    /// a WebSocket retransmits everything, so a datagram on it would be a lie.
+    pub fn datagram_limit(&self) -> Option<usize> {
+        match self {
+            Link::Ws(_) => None,
+            Link::Wt(link) => link.datagram_limit(),
+        }
+    }
+
+    /// One whole `DATAGRAM` frame, sent unreliably and immediately. `false` when
+    /// the carrier cannot take it, which the caller treats as a drop: a datagram
+    /// is never queued, retried or split.
+    pub fn write_datagram(&mut self, frame: Bytes) -> bool {
+        match self {
+            Link::Ws(_) => false,
+            Link::Wt(link) => link.write_datagram(frame),
         }
     }
 

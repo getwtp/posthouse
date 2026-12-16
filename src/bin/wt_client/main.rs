@@ -13,6 +13,7 @@
 
 mod carrier;
 mod proto;
+mod udp;
 
 use std::time::{Duration, Instant};
 
@@ -74,6 +75,7 @@ fn caps_text(caps: &[Capability]) -> String {
             proto::CAP_CARRIER => "carrier".to_string(),
             proto::CAP_RESOLVE => "resolve".to_string(),
             proto::CAP_PRIORITY if cap.value.len() == 1 => format!("priority={}", cap.value[0]),
+            proto::CAP_DATAGRAM_RELIABILITY => "datagram-reliability".to_string(),
             proto::CAP_SESSION_RESUME => "session-resume".to_string(),
             proto::CAP_STREAM_RESUME => "stream-resume".to_string(),
             id => format!("cap={id}"),
@@ -107,6 +109,36 @@ async fn main() {
     let version: u16 = flag(&args, "version")
         .and_then(|v| v.parse().ok())
         .unwrap_or(2);
+    // §4.1: what this client will accept back. Only a client that offers
+    // datagrams advertises carrier value 4 and `datagram-reliability`.
+    let client_max: u16 = flag(&args, "client-max-datagram")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(if has(&args, "udp") { 1200 } else { 0 });
+    let udp_args = has(&args, "udp").then(|| udp::Args {
+        host: host.clone(),
+        port,
+        tcp_port: flag(&args, "tcp-port")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(port),
+        datagrams: flag(&args, "datagrams")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
+        size: flag(&args, "size")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(32),
+        vary: has(&args, "vary"),
+        flood: flag(&args, "flood")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
+        misuse: has(&args, "misuse"),
+        tcp_probe: has(&args, "tcp-probe"),
+        associations: flag(&args, "associations")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1),
+        wait_ms: flag(&args, "wait-ms")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
+    });
 
     // §8.4: a carrier attaching to a session presents the token the previous
     // `HELLO` issued, and such a `HELLO` is version-2 encoded because the
@@ -118,17 +150,31 @@ async fn main() {
         version,
         carriers: if has(&args, "omit-carrier") {
             Vec::new()
+        } else if client_max > 0 {
+            // §3.5.1: value 4 is the datagram channel of this same connection,
+            // and a client that will send datagrams says so.
+            vec![
+                proto::CARRIER_WEBTRANSPORT,
+                proto::CARRIER_WEBTRANSPORT_DATAGRAM,
+            ]
         } else {
             vec![proto::CARRIER_WEBTRANSPORT]
         },
         v2_caps: !session.is_empty(),
         session,
+        max_datagram: client_max,
     };
     let first: u32 = flag(&args, "start-id")
         .and_then(|v| v.parse().ok())
         .unwrap_or(1);
     let mut client = Client::with_first_stream(offer, first).expect("offer");
-    let mut link = Carrier::connect(&url, digest).await.expect("webtransport");
+    let mut link = Carrier::connect(&url, digest, udp_args.is_some())
+        .await
+        .expect("webtransport");
+    client.set_carrier_datagram(link.datagram_limit().unwrap_or(0));
+    if has(&args, "ignore-max") {
+        client.send_oversize();
+    }
     link.send(client.take()).await.expect("hello");
 
     let started = Instant::now();
@@ -149,6 +195,7 @@ async fn main() {
                 same_stream(id, &bytes);
                 client.on_bytes(&bytes).expect("on_bytes")
             }
+            Some(Inbound::Datagram(bytes)) => client.on_bytes(&bytes).expect("datagram"),
             None => break,
         }
         link.send(client.take()).await.expect("handshake frames");
@@ -163,10 +210,18 @@ async fn main() {
         assert_eq!(client.version, want, "negotiated version");
     }
     println!(
-        "wt-client hello version={} caps={}",
+        "wt-client hello version={} caps={} max_datagram={}",
         client.version,
-        caps_text(&client.caps)
+        caps_text(&client.caps),
+        client.max_datagram
     );
+
+    // A UDP association on the same carrier: the datagram path, driven by its own
+    // scenario because a UDP association has no byte stream to argue with.
+    if let Some(udp_args) = udp_args {
+        udp::run(client, link, udp_args, started).await;
+        return;
+    }
 
     let mut ids = Vec::new();
     for index in 0..streams {
@@ -262,6 +317,7 @@ async fn main() {
                     same_stream(id, &bytes);
                     client.on_bytes(&bytes).expect("on_bytes")
                 }
+                Ok(Some(Inbound::Datagram(bytes))) => client.on_bytes(&bytes).expect("datagram"),
                 Ok(None) => break,
                 Err(_) => {}
             }
