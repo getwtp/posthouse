@@ -164,6 +164,17 @@
         "ignoredIds": [126],
         "unknownRequiredId": 127,
         "code": 8
+      },
+      {
+        "name": "caps-repeat-carrier-per-value",
+        "encoding": 1,
+        "hex": "010101010103010104030101",
+        "entries": [
+          { "id": 1, "required": false, "valueHex": "01" },
+          { "id": 1, "required": false, "valueHex": "03" },
+          { "id": 1, "required": false, "valueHex": "04" },
+          { "id": 3, "required": false, "valueHex": "01" }
+        ]
       }
     ],
     "datagrams": [
