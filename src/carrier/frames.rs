@@ -12,10 +12,19 @@ use super::{Conn, Fatal};
 use crate::address;
 use crate::codec;
 use crate::forward::{self, Target};
-use crate::session::{Lookup, OpenFailure, OpenStream, StreamCtl};
+use crate::session::{CarrierMsg, Lookup, OpenFailure, OpenStream, StreamCtl};
 
 /// §9.3: the ceiling both ledgers share.
 const WINDOW_CEILING: u64 = 0x7fff_ffff;
+
+/// §4.2: the `parent` option is a varint stream id. A value that is not one is a
+/// malformed CONNECT, which `parse` has already refused, so a miss here means no
+/// parent at all.
+fn parent_of(req: &wtp::wire::connect::Connect) -> Option<u32> {
+    req.option(wtp::wire::connect::PARENT)
+        .and_then(|value| wtp::frame::get_varint(value).ok())
+        .map(|(id, _)| id)
+}
 
 impl Conn {
     pub async fn on_message(&mut self, message: Message) -> Result<(), Fatal> {
@@ -150,6 +159,17 @@ impl Conn {
             }
         }
 
+        // The scheduler owns which stream is served when (§3.5): the weight and
+        // parent the CONNECT carried are read here, and the provisional pacing
+        // group is the destination as asked for until the dial settles it.
+        self.sched.open(
+            id,
+            req.weight(),
+            parent_of(&req),
+            format!("{}:{}", req.host, req.port),
+            opened.slot.send_window.clone(),
+            opened.slot.gate.clone(),
+        );
         tokio::spawn(forward::run(forward::Stream {
             id,
             carrier: self.id,
@@ -157,8 +177,7 @@ impl Conn {
             port: req.port,
             session,
             carrier_tx: self.carrier_tx.clone(),
-            frames: self.frames.clone(),
-            carrier_window: self.send_window.clone(),
+            gate: opened.slot.gate.clone(),
             slot: opened.slot,
             ctl: opened.ctl,
             cfg: self.cfg.clone(),
@@ -260,6 +279,9 @@ impl Conn {
                 return Err(Fatal::new(FLOW_CONTROL_ERROR, "session window overflow"));
             }
             self.send_window.grant(increment);
+            if !self.pump().await {
+                return Err(Fatal::new(0, ""));
+            }
             return Ok(());
         }
         let session = self.session.clone().expect("attached");
@@ -273,6 +295,7 @@ impl Conn {
             }
             Lookup::Pinned(slot) => {
                 slot.send_window.grant(increment);
+                self.pump().await;
                 Ok(())
             }
         }
@@ -311,7 +334,10 @@ impl Conn {
                 Ok(())
             }
             Lookup::Pinned(slot) => {
-                // A peer's RESET is answered with nothing (draft 01 §4.4).
+                // A peer's RESET is answered with nothing (draft 01 §4.4), and
+                // whatever was queued for it is dropped (§4.4: buffered data is
+                // discarded).
+                self.sched.close(f.stream);
                 let _ = slot.ctl.send(StreamCtl::Reset).await;
                 session.end_stream(f.stream);
                 Ok(())
@@ -338,7 +364,7 @@ impl Conn {
                 }
                 Err(_) => codec::resolved(id, 1, &[]),
             };
-            let _ = tx.send(frame.into()).await;
+            let _ = tx.send(CarrierMsg::Frame(frame)).await;
         });
     }
 }

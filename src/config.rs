@@ -21,6 +21,12 @@ pub const FRAME_POOL: usize = 64;
 /// so a stream can never hold more than the credit it was granted.
 pub const STREAM_QUEUE: usize = 4;
 
+/// Bytes one carrier may write into the WebSocket ahead of the socket's own
+/// drain. This is the bound that keeps a bulk stream from owning the pipe: with
+/// it, a small response waits for this many bytes rather than for every byte
+/// queued ahead of it. Measured in `bench/README.md`.
+pub const BURST_BYTES: usize = 1 << 20;
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// Destination ports a `CONNECT` may name. `None` allows every port.
@@ -52,6 +58,10 @@ pub struct Config {
     pub session_grace: Duration,
     /// Live sessions the relay will hold. Bounds the token table.
     pub max_sessions: usize,
+    /// Bytes one carrier writes ahead of the socket's drain (draft 02 §9).
+    pub burst_bytes: usize,
+    /// Whether this relay schedules by `weight` and `parent` (§3.5).
+    pub priority: bool,
 }
 
 impl Default for Config {
@@ -71,6 +81,8 @@ impl Default for Config {
             max_carriers_per_session: 4,
             session_grace: Duration::from_secs(30),
             max_sessions: 4096,
+            burst_bytes: BURST_BYTES,
+            priority: true,
         }
     }
 }

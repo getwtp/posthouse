@@ -30,14 +30,14 @@ fn a_version_offering_hello_is_always_v1_encoded() {
 
 #[test]
 fn the_server_advertises_ws_and_the_capabilities_it_actually_serves() {
-    let v1 = server_caps(1);
+    let v1 = server_caps(1, true);
     assert!(v1
         .iter()
         .any(|c| c.id == CARRIER && c.value == [CARRIER_WS]));
     assert!(v1.iter().any(|c| c.id == RESOLVE));
     assert!(!v1.iter().any(|c| c.id == SESSION_RESUME));
 
-    let v2 = server_caps(VERSION_V2);
+    let v2 = server_caps(VERSION_V2, true);
     assert!(v2.iter().any(|c| c.id == SESSION_RESUME));
     // `stream-resume` is never advertised: RESUME/RESUMED are not implemented.
     assert!(!v2.iter().any(|c| c.id == wtp::wire::caps::STREAM_RESUME));
@@ -45,6 +45,13 @@ fn the_server_advertises_ws_and_the_capabilities_it_actually_serves() {
     assert!(!v2
         .iter()
         .any(|c| c.id == wtp::wire::caps::DATAGRAM_RELIABILITY));
+    // §3.5: `priority = 1` is advertised only because this build schedules.
+    assert!(v2.iter().any(|c| c.id == PRIORITY && c.value == [1]));
+    assert!(v1.iter().any(|c| c.id == PRIORITY && c.value == [1]));
+    // A relay told not to schedule says so instead of claiming it does.
+    assert!(!server_caps(VERSION_V2, false)
+        .iter()
+        .any(|c| c.id == PRIORITY));
 }
 
 #[test]

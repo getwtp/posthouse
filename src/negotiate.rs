@@ -40,11 +40,16 @@ pub fn offer_encoding(version: u16, session_empty: bool) -> Encoding {
 /// `stream-resume` is deliberately absent: `RESUME`/`RESUMED` are not
 /// implemented, so advertising it would promise a stream survives a carrier
 /// change and then drop it.
-pub fn server_caps(version: u16) -> Vec<Cap> {
+pub fn server_caps(version: u16, priority: bool) -> Vec<Cap> {
     let mut out = vec![
         Cap::new(caps::CARRIER, false, &[caps::CARRIER_WS]),
         Cap::new(caps::RESOLVE, false, &[]),
     ];
+    // §3.5: `priority = 1` means `weight` and `parent` are scheduled by, so only
+    // a relay that has a scheduler advertises it.
+    if priority {
+        out.push(Cap::new(caps::PRIORITY, false, &[1]));
+    }
     if version >= VERSION_V2 {
         out.push(Cap::new(caps::SESSION_RESUME, false, &[]));
     }

@@ -19,6 +19,7 @@ use wtp::{code, Error};
 use crate::config::{Config, STREAM_QUEUE};
 use crate::negotiate::{advertised_carriers, session_caps_key};
 use crate::pool::Reusable;
+use crate::sched::Gate;
 use crate::window::Window;
 
 pub type CarrierId = u64;
@@ -30,6 +31,33 @@ pub enum StreamCtl {
     Data(Reusable),
     Fin,
     Reset,
+}
+
+/// What a stream's socket task hands its carrier: bytes to schedule, and the
+/// events that order them (draft 02 §3.5). A frame is encoded by the carrier, so
+/// the scheduler decides what goes on the wire and the task only says what it
+/// has.
+#[derive(Debug)]
+pub enum CarrierMsg {
+    Data {
+        id: u32,
+        bytes: Bytes,
+    },
+    Fin {
+        id: u32,
+    },
+    Reset {
+        id: u32,
+        code: u16,
+        reason: String,
+    },
+    /// The socket settled on this resolved destination: the pacing group.
+    Dialed {
+        id: u32,
+        dest: String,
+    },
+    /// A frame for this carrier that no stream owns, such as `RESOLVED`.
+    Frame(Vec<u8>),
 }
 
 /// The receive side of one stream's window: what the client may still send and
@@ -53,19 +81,22 @@ pub struct StreamSlot {
     /// Set when the client's `FIN` arrived: any later `DATA` is a connection
     /// fault (draft 01 §4.4 as the Node relay reads it).
     pub recv_fin: Arc<AtomicBool>,
+    /// This stream's bounded outbound queue: the task parks when it is full, so a
+    /// client that stops reading costs one queue and not the carrier's memory.
+    pub gate: Arc<Gate>,
 }
 
 /// One carrier, as the session holds it: where its frames go and the last id it
 /// may name in `GOAWAY`.
 #[derive(Clone)]
 pub struct CarrierSlot {
-    pub tx: mpsc::Sender<Bytes>,
+    pub tx: mpsc::Sender<CarrierMsg>,
     pub last_stream: Arc<AtomicUsize>,
     pub streams: Arc<AtomicUsize>,
 }
 
 impl CarrierSlot {
-    pub fn new(tx: mpsc::Sender<Bytes>) -> Self {
+    pub fn new(tx: mpsc::Sender<CarrierMsg>) -> Self {
         Self {
             tx,
             last_stream: Arc::new(AtomicUsize::new(0)),
@@ -238,6 +269,7 @@ impl Session {
             bytes_in: Arc::new(AtomicU64::new(0)),
             bytes_out: Arc::new(AtomicU64::new(0)),
             recv_fin: Arc::new(AtomicBool::new(false)),
+            gate: Gate::new(),
         };
         if let Some(c) = inner.carriers.get(&carrier) {
             c.streams.fetch_add(1, Ordering::Relaxed);

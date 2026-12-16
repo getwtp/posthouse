@@ -4,6 +4,10 @@
 //! The relay never parses what it forwards. A `CONNECT` pins a stream to the
 //! carrier it arrived on (§8.3), so everything here talks to that carrier's
 //! sender and no other.
+//!
+//! Outbound bytes are not frames yet: they go to the carrier's scheduler, which
+//! decides which stream's bytes go out next (§3.5) and encodes them. This task
+//! waits for room in its own bounded queue and never blocks the carrier.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -15,11 +19,9 @@ use tokio_tungstenite::tungstenite::Bytes;
 use wtp::code::*;
 
 use crate::address;
-use crate::codec;
 use crate::config::{Config, CHUNK};
-use crate::pool::{Pool, Reusable};
-use crate::session::{CarrierId, Session, StreamCtl, StreamId, StreamSlot};
-use crate::window::Window;
+use crate::sched::Gate;
+use crate::session::{CarrierId, CarrierMsg, Session, StreamCtl, StreamId, StreamSlot};
 
 /// What a `CONNECT` asked for: an address the client already resolved, or a name
 /// the relay has to resolve and judge.
@@ -34,10 +36,9 @@ pub struct Stream {
     pub target: Target,
     pub port: u16,
     pub session: Arc<Session>,
-    pub carrier_tx: mpsc::Sender<Bytes>,
-    /// The carrier's frame buffers, so a frame is encoded into a warm block.
-    pub frames: Arc<Pool>,
-    pub carrier_window: Arc<Window>,
+    pub carrier_tx: mpsc::Sender<CarrierMsg>,
+    /// This stream's bounded outbound queue.
+    pub gate: Arc<Gate>,
     pub slot: StreamSlot,
     pub ctl: mpsc::Receiver<StreamCtl>,
     pub cfg: Arc<Config>,
@@ -72,7 +73,13 @@ pub async fn run(stream: Stream) {
     match dial(&stream).await {
         Ok(socket) => forward(stream, socket).await,
         Err(refusal) => {
-            send(&tx, codec::reset(id, refusal.code, &refusal.reason)).await;
+            let _ = tx
+                .send(CarrierMsg::Reset {
+                    id,
+                    code: refusal.code,
+                    reason: refusal.reason,
+                })
+                .await;
         }
     }
     session.end_stream(id);
@@ -121,6 +128,17 @@ async fn resolve(host: &str, port: u16, allow_private: bool) -> Result<SocketAdd
 }
 
 async fn forward(mut stream: Stream, socket: TcpStream) {
+    // The pacing group is the resolved destination, not the name that was asked
+    // for: two names for one address share one budget.
+    if let Ok(peer) = socket.peer_addr() {
+        let _ = stream
+            .carrier_tx
+            .send(CarrierMsg::Dialed {
+                id: stream.id,
+                dest: peer.to_string(),
+            })
+            .await;
+    }
     let (mut reader, mut writer) = socket.into_split();
     let mut buf = vec![0u8; CHUNK];
     let mut fin_sent = false;
@@ -147,13 +165,7 @@ async fn forward(mut stream: Stream, socket: TcpStream) {
                 Some(StreamCtl::Reset) => break,
             },
             read = reader.read(&mut buf), if !fin_sent => match read {
-                Ok(0) => {
-                    if send(&stream.carrier_tx, codec::fin(stream.id)).await {
-                        fin_sent = true;
-                    }
-                    if client_fin { break }
-                    Outcome::Continue
-                }
+                Ok(0) => Outcome::Eof,
                 Ok(n) => Outcome::Data(n),
                 Err(err) => Outcome::Reset(err.into()),
             },
@@ -162,38 +174,46 @@ async fn forward(mut stream: Stream, socket: TcpStream) {
         match outcome {
             Outcome::Continue => {}
             Outcome::Reset(refusal) => {
-                send(
-                    &stream.carrier_tx,
-                    codec::reset(stream.id, refusal.code, &refusal.reason),
-                )
-                .await;
+                let _ = stream
+                    .carrier_tx
+                    .send(CarrierMsg::Reset {
+                        id: stream.id,
+                        code: refusal.code,
+                        reason: refusal.reason,
+                    })
+                    .await;
                 break;
             }
-            Outcome::Data(n) => {
-                let max = stream.cfg.max_frame.min(CHUNK as u32);
-                let mut offset = 0usize;
-                while offset < n {
-                    let want = ((n - offset) as u32).min(max).max(1);
-                    let take =
-                        take_credit(&stream.slot.send_window, &stream.carrier_window, want).await;
-                    let take = take.min(want) as usize;
-                    if take == 0 {
-                        break;
-                    }
-                    let mut frame = stream.frames.take();
-                    codec::data_into(&mut frame, stream.id, &buf[offset..offset + take], false);
-                    let ok = send_frame(&stream.carrier_tx, frame).await;
-                    if !ok {
-                        break;
-                    }
-                    stream.session.add_bytes_out(take as u64);
-                    stream
-                        .slot
-                        .bytes_out
-                        .fetch_add(take as u64, std::sync::atomic::Ordering::Relaxed);
-                    offset += take;
+            Outcome::Eof => {
+                let sent = stream
+                    .carrier_tx
+                    .send(CarrierMsg::Fin { id: stream.id })
+                    .await
+                    .is_ok();
+                if !sent {
+                    break;
                 }
-                if offset < n {
+                fin_sent = true;
+                if client_fin {
+                    break;
+                }
+            }
+            Outcome::Data(n) => {
+                // Room in this stream's own queue before handing the bytes over:
+                // the queue is the bound on what one stream costs the relay, and
+                // a client that stops reading parks this task here with at most
+                // one chunk in hand.
+                stream.gate.room().await;
+                let bytes = Bytes::copy_from_slice(&buf[..n]);
+                let sent = stream
+                    .carrier_tx
+                    .send(CarrierMsg::Data {
+                        id: stream.id,
+                        bytes,
+                    })
+                    .await
+                    .is_ok();
+                if !sent {
                     break;
                 }
             }
@@ -205,30 +225,9 @@ async fn forward(mut stream: Stream, socket: TcpStream) {
 
 enum Outcome {
     Continue,
+    Eof,
     Data(usize),
     Reset(Refusal),
-}
-
-/// Waits for credit on both ledgers and takes the same number of bytes from each,
-/// giving back whatever the smaller ledger could not cover.
-async fn take_credit(stream: &Arc<Window>, carrier: &Arc<Window>, want: u32) -> u32 {
-    let taken = stream.reserve(want).await;
-    let usable = carrier.reserve(taken).await;
-    if usable < taken {
-        stream.grant(taken - usable);
-    }
-    usable
-}
-
-/// `false` when the carrier is gone, which is this stream's cue to stop.
-async fn send(tx: &mpsc::Sender<Bytes>, frame: Vec<u8>) -> bool {
-    tx.send(Bytes::from(frame)).await.is_ok()
-}
-
-/// The same for a frame encoded into a pooled buffer: the sink owns it from
-/// here, and it returns to the pool when the sink is done with it.
-async fn send_frame(tx: &mpsc::Sender<Bytes>, frame: Reusable) -> bool {
-    tx.send(Bytes::from_owner(frame)).await.is_ok()
 }
 
 fn socket_code(err: &std::io::Error) -> u16 {

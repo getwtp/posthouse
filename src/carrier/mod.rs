@@ -26,13 +26,14 @@ use crate::codec;
 use crate::config::{Config, CARRIER_QUEUE};
 use crate::negotiate;
 use crate::pool::Pool;
-use crate::session::{CarrierId, CarrierSlot, RecvLedger, Session, Sessions};
+use crate::sched::{Emit, Item, Scheduler};
+use crate::session::{CarrierId, CarrierMsg, CarrierSlot, RecvLedger, Session, Sessions};
 use crate::window::Window;
 
 /// The channels and counters a carrier shares with its session.
 pub struct CarrierChannel {
-    pub rx: mpsc::Receiver<Bytes>,
-    pub tx: mpsc::Sender<Bytes>,
+    pub rx: mpsc::Receiver<CarrierMsg>,
+    pub tx: mpsc::Sender<CarrierMsg>,
     pub frames: Arc<Pool>,
     pub last_stream: Arc<AtomicUsize>,
     pub streams: Arc<AtomicUsize>,
@@ -52,18 +53,21 @@ pub struct Conn {
     pub sessions: Arc<Sessions>,
     pub ip: IpAddr,
     pub ws: WebSocketStream<TcpStream>,
-    pub rx: mpsc::Receiver<Bytes>,
+    pub rx: mpsc::Receiver<CarrierMsg>,
     pub session: Option<Arc<Session>>,
     pub version: u16,
     pub limits: Limits,
     /// Bytes the client may still send on this carrier (stream 0), draft 01 §7.
     pub send_window: Arc<Window>,
     pub recv: Arc<Mutex<RecvLedger>>,
-    pub carrier_tx: mpsc::Sender<Bytes>,
+    pub carrier_tx: mpsc::Sender<CarrierMsg>,
     /// Reusable frame buffers, shared with this carrier's streams.
     pub frames: Arc<Pool>,
     pub last_stream: Arc<AtomicUsize>,
     pub streams: Arc<AtomicUsize>,
+    /// Which stream's bytes go out next, and how many of them may be in flight
+    /// ahead of the socket (§3.5).
+    pub sched: Scheduler,
     greeted: bool,
 }
 
@@ -106,6 +110,7 @@ impl Conn {
             frames,
             last_stream,
             streams,
+            sched: Scheduler::new(),
             greeted: false,
         }
     }
@@ -134,21 +139,21 @@ impl Conn {
                     }
                 }
                 queued = self.rx.recv() => {
-                    let Some(frame) = queued else { break };
-                    if !self.feed(frame).await {
+                    let Some(message) = queued else { break };
+                    if !self.on_carrier_msg(message).await {
                         break;
                     }
-                    // Whatever else is already queued goes in the same WebSocket
-                    // write: one syscall for a burst of stream frames.
+                    // Whatever else is already queued is collected before the
+                    // rotation runs, so a burst of stream events costs one pass.
                     let mut batched = 0;
                     while batched < 64 {
                         let Ok(next) = self.rx.try_recv() else { break };
-                        if !self.feed(next).await {
+                        if !self.on_carrier_msg(next).await {
                             break;
                         }
                         batched += 1;
                     }
-                    if !self.flush().await {
+                    if !self.pump().await {
                         break;
                     }
                 }
@@ -247,7 +252,7 @@ impl Conn {
             max_frame: self.cfg.max_frame,
             // No datagram carrier exists in this build, so `max_datagram` is 0.
             max_datagram: 0,
-            caps: negotiate::server_caps(version),
+            caps: negotiate::server_caps(version, self.cfg.priority),
         };
         let encoding = if version >= VERSION_V2 {
             Encoding::V2
@@ -261,9 +266,73 @@ impl Conn {
         Ok(())
     }
 
+    /// A stream task's news: bytes for the rotation, an end of stream, a refusal,
+    /// the resolved destination it settled on, or a frame that no stream owns.
+    async fn on_carrier_msg(&mut self, message: CarrierMsg) -> bool {
+        match message {
+            CarrierMsg::Data { id, bytes } => {
+                self.sched.push(id, Item::Data(bytes));
+            }
+            CarrierMsg::Fin { id } => {
+                self.sched.push(id, Item::Fin);
+            }
+            CarrierMsg::Dialed { id, dest } => self.sched.rebind(id, dest),
+            CarrierMsg::Reset { id, code, reason } => {
+                self.sched.close(id);
+                return self.write(codec::reset(id, code, &reason)).await;
+            }
+            CarrierMsg::Frame(frame) => return self.write(frame).await,
+        }
+        true
+    }
+
+    /// Writes whatever the rotation serves, up to the burst window, then flushes.
+    /// A short write is normal: the rest waits for the next window or drain.
+    async fn pump(&mut self) -> bool {
+        let cap = self.cfg.burst_bytes;
+        let mut fed = 0usize;
+        loop {
+            if fed >= cap {
+                if !self.flush().await {
+                    return false;
+                }
+                fed = 0;
+            }
+            let Some(emit) = self.sched.next(&self.send_window, self.cfg.max_frame) else {
+                break;
+            };
+            match emit {
+                Emit::Data(id, bytes) => {
+                    let mut frame = self.frames.take();
+                    codec::data_into(&mut frame, id, &bytes, false);
+                    let len = bytes.len();
+                    if !self.feed(Bytes::from_owner(frame)).await {
+                        return false;
+                    }
+                    if let Some(session) = &self.session {
+                        session.add_bytes_out(len as u64);
+                    }
+                    fed += len;
+                }
+                Emit::Fin(id) => {
+                    if !self.feed(Bytes::from(codec::fin(id))).await {
+                        return false;
+                    }
+                }
+            }
+        }
+        // Ends of stream are ordered behind their own bytes by the rotation, and
+        // they are not part of the byte budget.
+        while let Some(id) = self.sched.take_fin() {
+            if !self.feed(Bytes::from(codec::fin(id))).await {
+                return false;
+            }
+        }
+        self.flush().await
+    }
+
     /// Queues one already-encoded frame on the WebSocket without flushing it, so
-    /// a burst of frames costs one write.
-    ///
+    /// a burst of frames costs one write.    ///
     /// The frame is handed over by ownership, not copied in here: the sink takes
     /// `Bytes`, copies once into its own write buffer and drops it, and a pooled
     /// frame goes back to its free list on that drop.
