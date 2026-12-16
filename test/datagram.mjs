@@ -303,7 +303,11 @@ try {
       const { code } = P.decodeReset(refused.payload);
       assert.equal(code, 0x0104, `${name}: proto = 2 must be BLOCKED_BY_POLICY`);
 
-      const datagramId = client.open("127.0.0.1", origin.port);
+      // A stream the relay can really dial, so the only `RESET` this id can get
+      // is the datagram's. Opening against the UDP-only port instead raced that
+      // answer against the dial's `DEST_REFUSED`, and the test read whichever
+      // arrived first.
+      const datagramId = client.open("127.0.0.1", tcp.port);
       client.send(P.datagramFrame(datagramId, Buffer.from("hi")));
       const refusedDatagram = await client.next(
         (f) => f.type === P.T.RESET && f.stream === datagramId,
