@@ -17,9 +17,7 @@ import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import * as P from "../../relay/src/protocol.mjs";
-import { createRelay } from "../../relay/src/relay.mjs";
-import { TestClient } from "../../relay/test/client.mjs";
+import { P, TestClient, createRelay } from "./relay.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BIN = (name) => {

@@ -4,11 +4,16 @@ The production Wayfarer relay: a native server state machine over the `wtp` wire
 codec, forwarding TCP streams for a client that has been negotiated and pinned,
 over a WebSocket carrier and over a WebTransport one.
 
-The Node relay in [`relay/`](../relay) stays the readable reference for every
-frame and every vector. This crate is held to the same wire by construction: it
-encodes and decodes nothing itself, and calls `wtp::frame` / `wtp::wire` for
-every byte that goes on the wire. If the two ever disagree, the Node relay and
-`spec/vectors.json` are right.
+The Node relay in [getwtp/wayfarer's `relay/`](https://github.com/getwtp/wayfarer/tree/main/relay)
+stays the readable reference for every frame and every vector. This crate is held
+to the same wire by construction: it encodes and decodes nothing itself, and
+calls `wtp::frame` / `wtp::wire` for every byte that goes on the wire. If the two
+ever disagree, the Node relay and `spec/vectors.json` are right.
+
+This repository is the deployable service and nothing else. The contract —
+`spec/vectors.json`, `docs/protocol/`, the Node reference relay and the interop
+matrix — is [getwtp/wayfarer](https://github.com/getwtp/wayfarer), and the wire
+arrives here as the `wtp` crate at a tag, never as a path.
 
 ## Scope of this build
 
@@ -101,8 +106,8 @@ Deliberately **not** here, and not advertised in any capability list:
 | `src/pool.rs` | Reusable frame buffers, recycled through the WebSocket sink. |
 | `src/server.rs` | Listener, subprotocol-required upgrade, per-IP cap. |
 | `src/bin/client.rs` | `posthouse-client`: the `wtp` crate's client, for interop. |
-| `test/` | Address parity table, interop, soak. |
-| `bench/` | Throughput against the Node relay. |
+| `test/` | Interop against the reference relay, the carrier gates, soak. |
+| `bench/` | Carrier coupling on the WebTransport carrier. |
 
 ## Dependencies
 
@@ -187,19 +192,24 @@ WebTransport, 32 streams × 256 KiB through 5% datagram loss completed in 2.19 s
 with no stall and 2.15 s with one stream stalled (−2.0%, inside the trial range),
 every moving stream byte-exact, at a peak relay RSS of 32.2 MiB and 61.8 MiB
 respectively. The stall costs no measurable time and about 30 MiB of relay
-memory. Raw numbers and method: `../bench/README.md`, "Carrier coupling on both
-relays".
+memory. Raw numbers and method:
+[getwtp/wayfarer's `bench/README.md`](https://github.com/getwtp/wayfarer/blob/main/bench/README.md),
+"Carrier coupling on both relays".
 
 ## Policy parity with the Node relay
 
 `posthouse` ports `relay/src/address.mjs` line for line, including its reason
-strings, and both sides are tested against one shared table
-(`test/address-table.json`, 47 destinations covering every IPv4 special-purpose
-block, IPv6 global unicast, `2001:db8::/32`, `2002::/16`, NAT64, `::ffff:` mapped
-forms, the deprecated IPv4-compatible form, and unparseable input):
+strings. The shared table is the contract's — 47 destinations covering every IPv4
+special-purpose block, IPv6 global unicast, `2001:db8::/32`, `2002::/16`, NAT64,
+`::ffff:` mapped forms, the deprecated IPv4-compatible form, and unparseable
+input — and it lives at `relay/test/address-table.json` in getwtp/wayfarer. This
+repository vendors it as `tests/address-table.json`:
 
-- `tests/address.rs` — `posthouse::address::block_reason` against every row.
-- `node test/parity.mjs` — `relay/src/address.mjs::blockReason` against the same rows.
+- `tests/address.rs` — `posthouse::address::block_reason` against every row here.
+- `relay/test/address.test.mjs` in getwtp/wayfarer — `blockReason` against the
+  same rows.
+- getwtp/wayfarer's `vectors-parity` job diffs the two copies, the same way it
+  diffs the wire vectors against the pinned `wtp` crate.
 
 Port policy, per-IP caps, idle timeouts, stream limits, the byte quota and the
 refusal codes are asserted through the wire in `test/interop.mjs` rather than by
@@ -229,21 +239,59 @@ posthouse webtransport on 127.0.0.1:4433 cert-sha256=aa:bb:…
 is what a client pins. Without `--wt-cert`/`--wt-key` the endpoint generates a
 self-signed certificate, which is a harness convenience and not a deployment.
 
+## Running a public endpoint
+
+The relay is a dialer, not a web server: it speaks WebSocket (and, with
+`--wt-port`, WebTransport over UDP), forwards TCP streams, and serves no HTTP. A
+public deployment is the binary plus a policy:
+
+```sh
+./target/release/posthouse   --host=0.0.0.0 --port=443 --ports=443,80   --threads=4 --max-streams=256 --max-conn-per-ip=16   --wt-port=4433 --wt-cert=/etc/posthouse/cert.pem --wt-key=/etc/posthouse/key.pem
+```
+
+- **Never pass `--allow-private` publicly.** It disables the egress gate that
+  keeps a peer out of loopback, link-local and the reserved ranges; it exists so
+  the tests can dial an origin on 127.0.0.1.
+- **Never pass `--ports=any` publicly.** It removes the destination port
+  allowlist; name the ports you mean (`--ports=443,80`).
+- **WebTransport needs a certificate a client can pin** through `--wt-cert` and
+  `--wt-key`. The self-signed certificate generated when they are absent is a
+  harness convenience: its sha-256 is printed for pinning, not for deployment.
+- The binary prints one line per listener at startup (`posthouse listening on
+  ...`, `posthouse webtransport on ... cert-sha256=...`) and a line for each
+  refusal with its WTP code. There is deliberately no metrics endpoint, no admin
+  API and no configuration file: flags only, so what is running is the command
+  line.
+- Run it under a supervisor that restarts it. A restart ends every session;
+  session tokens do not survive the process and a client starts again with a
+  fresh `HELLO`.
+
+What it is not: not the reference implementation, not an HTTP proxy (it cannot
+read what it forwards), not a TLS terminator, and it has no accounts, no
+authentication and no rate limiting beyond the policy numbers in `src/config.rs`.
+
 ## Tests and gates
 
 ```sh
-cargo test                      # 20: window, address parity, negotiation, vectors
-node test/parity.mjs            # the Node side of the parity table
+cargo test                      # window, address parity, negotiation, vectors
 node test/interop.mjs           # Rust↔Node, both directions
 node test/webtransport.mjs      # A2's gate on the wire: WebTransport transfer, refusals, a stalled stream under loss
 node test/datagram.mjs          # A3's gate: datagram echo, loss and reorder, oversize, flood caps
-node ../browser/test-webtransport.mjs   # the same gate from a browser (needs Chrome or Edge)
 node test/soak.mjs              # 1 GiB byte-identical, 100 streams, churn
-node bench/throughput.mjs       # Node vs Rust, per core
+node bench/coupling-wt.mjs      # carrier coupling on the WebTransport carrier
 ```
 
-All of them need `(cd ../relay && npm ci)` once for the `ws` package the Node test
-client uses.
+All of them need `(cd ../wayfarer/relay && npm ci)` once for the `ws` package the
+Node test client uses. This repository has no reference relay of its own:
+`test/relay.mjs` finds one through `WTP_RELAY_DIR`, or the sibling checkout
+`../wayfarer/relay` that CI makes. Two gates point the other way and live with
+the contract:
+
+- The **interop matrix** ([`docs/interop-matrix.md`](https://github.com/getwtp/wayfarer/blob/main/docs/interop-matrix.md),
+  22 cells) is getwtp/wayfarer's, in `interop/matrix.mjs`, and it runs against
+  this repository at a pinned tag in wayfarer's `interop` CI job.
+- The **browser over WebTransport** gate (`browser/test-webtransport.mjs`) is
+  getwtp/wayfarer's too, and runs there against the pinned binary.
 
 Results on a Ryzen 5 5500GT (Windows 11, Node 24):
 
@@ -282,7 +330,8 @@ Results on a Ryzen 5 5500GT (Windows 11, Node 24):
   client), 100 concurrent streams byte-identical, session alive after 20 s of
   churn, and peak relay RSS 15.6 MiB sampled every 500 ms (the sampler is a
   process spawn on Windows, so the timed run uses `--no-rss`).
-- Throughput, one stream, median of three trials, payload 256 MiB:
+- Throughput, one stream, median of three trials, payload 256 MiB, measured by
+  getwtp/wayfarer's `bench/posthouse-throughput.mjs` (it spawns this binary):
 
 | Client | Node relay (`relay/src`) | Rust relay (`posthouse`, 1 thread) | Ratio |
 |---|---|---|---|
@@ -298,10 +347,10 @@ WebSocket without an intermediate copy.
 
 ### Published on the CI bench host (2026-12-16)
 
-`.github/workflows/bench.yml`, `ubuntu-latest` (ubuntu-26.04, AMD EPYC 9V74,
+getwtp/wayfarer's `.github/workflows/bench.yml`, `ubuntu-latest` (ubuntu-26.04, AMD EPYC 9V74,
 Node 22.23.5), 2026-12-16. Wall rates on a shared runner are a distribution, so
 the per-core claim is the relay process's own CPU time, and trials are
-interleaved. Full conditions in `../bench/README.md`.
+interleaved. Full conditions in getwtp/wayfarer's `bench/README.md`.
 
 | 256 MiB, Rust `wtp` client, 7 trials | Node reference | `posthouse` (1 thread) |
 |---|---|---|

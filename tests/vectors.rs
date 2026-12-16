@@ -1,6 +1,8 @@
-//! The crate's wire is `wtp`'s wire: every golden frame in `spec/vectors.json`
-//! has to decode here exactly as it does in the Node relay, and the frames this
-//! relay writes have to be byte-identical to the vectors that pin them.
+//! The crate's wire is `wtp`'s wire: every golden frame in the contract's
+//! `spec/vectors.json` has to decode here exactly as it does in the Node relay,
+//! and the frames this relay writes have to be byte-identical to the vectors that
+//! pin them. `tests/vectors.json` is a vendored copy of the contract's file;
+//! getwtp/wayfarer's `vectors-parity` job diffs the two on every push.
 
 use posthouse::codec;
 use posthouse::negotiate;
@@ -9,8 +11,8 @@ use wtp::wire::caps::Encoding;
 use wtp::wire::{connect, hello, resume};
 
 fn spec() -> serde_json::Value {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../spec/vectors.json");
-    let text = std::fs::read_to_string(path).expect("spec/vectors.json");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors.json");
+    let text = std::fs::read_to_string(path).expect("tests/vectors.json");
     serde_json::from_str(&text).expect("vectors json")
 }
 

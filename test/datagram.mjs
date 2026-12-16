@@ -29,8 +29,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import * as P from "../../relay/src/protocol.mjs";
-import { TestClient } from "../../relay/test/client.mjs";
+import { P, TestClient } from "./relay.mjs";
 import { lossyLink } from "./loss.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));

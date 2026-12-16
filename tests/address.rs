@@ -1,12 +1,13 @@
 //! Policy parity with the Node relay: every destination in the shared table must
-//! get the same answer from both implementations. The table's expected values are
-//! `relay/src/address.mjs`'s own output, and `test/parity.mjs` re-checks the Node
-//! side so a change to either implementation breaks a test.
+//! get the same answer from both implementations. The table is the contract's
+//! (`getwtp/wayfarer`'s `relay/test/address-table.json`); `tests/address-table.json`
+//! is a vendored copy and wayfarer's `vectors-parity` job diffs the two, so a
+//! change to either implementation breaks a test on one side or both.
 
 use posthouse::address::block_reason;
 
 fn table() -> Vec<(String, Option<String>)> {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/test/address-table.json");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/address-table.json");
     let text = std::fs::read_to_string(path).expect("address table");
     let spec: serde_json::Value = serde_json::from_str(&text).expect("table json");
     spec["cases"]

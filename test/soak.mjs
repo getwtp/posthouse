@@ -15,8 +15,7 @@ import net from "node:net";
 import path from "node:path";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
-import * as P from "../../relay/src/protocol.mjs";
-import { TestClient } from "../../relay/test/client.mjs";
+import { P, TestClient, RELAY_DIR } from "./relay.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const args = Object.fromEntries(
@@ -87,7 +86,7 @@ async function nodeRelay() {
   const port = await freePort();
   const child = spawn(
     process.execPath,
-    [path.join(HERE, "..", "..", "relay", "src", "relay.mjs"), String(port), "--allow-private", "--ports=any"],
+    [path.join(RELAY_DIR, "src", "relay.mjs"), String(port), "--allow-private", "--ports=any"],
     { stdio: ["ignore", "pipe", "inherit"] },
   );
   await waitFor(child, "relay", /relay listening on :(\d+)/);

@@ -1,15 +1,15 @@
 // Carrier coupling on the WebTransport carrier: what one stalled stream costs
 // its neighbours when every WTP stream has its own QUIC stream.
 //
-//   (cd posthouse && cargo build --release)
+//   cargo build --release
 //   node bench/coupling-wt.mjs                 # 32 streams, 5% loss, 3 trials
 //   node bench/coupling-wt.mjs --streams=8 --trials=1 --loss=0.01
 //   node bench/coupling-wt.mjs --delay=20      # propagation delay; see below
 //
-// The WebSocket side of the same question is `bench/coupling.mjs` in the tree
-// root, over the TCP emulator. This one uses the UDP loss proxy the A2 gate
-// already uses (`posthouse/test/loss.mjs`), because QUIC is encrypted and there is
-// nothing below the datagram to model. The comparison that decides draft 02's
+// The WebSocket side of the same question is getwtp/wayfarer's `bench/coupling.mjs`
+// over the TCP emulator, with `RELAY=posthouse` pointed at this binary. This one
+// uses the UDP loss proxy the A2 gate already uses (`test/loss.mjs`), because QUIC
+// is encrypted and there is nothing below the datagram to model. The comparison that decides draft 02's
 // `webtransport` carrier default is the *stall penalty within a carrier*:
 // no-stall and stalled runs on the same path, same streams, same payload.
 //

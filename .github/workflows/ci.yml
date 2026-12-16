@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  NODE_VERSION: "22"
+  # The wire contract, the golden vectors and the reference relay are
+  # getwtp/wayfarer, and this repository pins them rather than copying them.
+  #
+  # Pinned by commit, not by tag, on purpose: wayfarer's tag namespace carries
+  # the tags the split-out libraries pushed there (v1.1.0-v1.7.0 and v2.0.0
+  # point at translator, wtls and wayfarer-http commits), so there is no
+  # wayfarer release tag to pin yet. This is the commit the split was cut from;
+  # bump it — and go back to a tag — when wayfarer publishes one.
+  WAYFARER: df45e803bdb84936ddf5afd14f4906aa1de75363
+  WTP_RELAY_DIR: ${{ github.workspace }}/wayfarer/relay
+
+jobs:
+  relay:
+    name: relay — unit, wire and carrier gates against the pinned contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out the contract and its reference relay
+        uses: actions/checkout@v4
+        with:
+          repository: getwtp/wayfarer
+          ref: ${{ env.WAYFARER }}
+          path: wayfarer
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - run: npm ci --prefix wayfarer/relay
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo build --release
+      - name: Rust↔Node interop, both directions
+        run: node test/interop.mjs
+      - name: UDP associations and datagrams — echo, loss, oversize, flood caps
+        run: node test/datagram.mjs
+      - name: WebTransport carrier — transfer, refusals, a stalled stream under loss
+        run: node test/webtransport.mjs
+      - name: Soak — 64 MiB and 100 streams
+        run: node test/soak.mjs --bytes=67108864 --streams=100 --seconds=10
+      - name: Coupling on WebTransport, one trial (a correctness check)
+        run: node bench/coupling-wt.mjs --streams=8 --trials=1

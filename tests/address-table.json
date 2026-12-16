@@ -1,5 +1,5 @@
 {
-  "note": "Expected destinations are relay/src/address.mjs blockReason(). Both relays are tested against this table: tests/address.rs for Rust, test/parity.mjs for Node.",
+  "note": "Expected destinations are relay/src/address.mjs blockReason(). This is the contract's copy; getwtp/posthouse vendors it as tests/address-table.json for its own port of the egress gate, and the vectors-parity CI job diffs the two.",
   "cases": [
     {
       "address": "0.0.0.1",
