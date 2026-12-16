@@ -8,7 +8,12 @@ Published numbers name their host. **CI** is the GitHub-hosted bench runner
 **device** is DESKTOP-OKF8SI2 (Windows 11, Ryzen 5 5500GT, 12 threads). The
 device is for iteration; the ranking is CI. The CI run is wayfarer's `bench` run 49820588262,
 commit wayfarer `668b08a` (the relay then lived in wayfarer as `relayd`), relay pinned to CPUs 0–1 and generators/origins to 2–3.
-`ci.yml` was green 10/10 at that commit and at the head of this branch.
+wayfarer's `ci.yml` was green 10/10 at that commit and at the head of that branch
+([getwtp/wayfarer#89](https://github.com/getwtp/wayfarer/pull/89)). The harness, this
+report and the flamegraphs were then ported to this repository
+([getwtp/posthouse#4](https://github.com/getwtp/posthouse/pull/4)) when release 1.2.0
+moved the relay here; the measurements below were not re-run for the port, and the
+flamegraph symbols still read `relayd::` because that is the binary that ran.
 
 ## Table of measured costs
 
@@ -241,6 +246,7 @@ relay's utilization over the window is reported with the result.
 
 ### 1. The WebTransport carrier stops moving a session after ~64–128 MiB
 
+Filed as [getwtp/posthouse#5](https://github.com/getwtp/posthouse/issues/5).
 Bracketed by the same harness (`wt-bracket.txt` in the bench artifact, CI host):
 
 | shape | bytes per session | result |
