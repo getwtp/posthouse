@@ -198,8 +198,10 @@ process's `PeakWorkingSet64` is a lifetime peak: read off a relay that outlives
 its rows, it is the sum of those rows. Device run (DESKTOP-OKF8SI2, Windows 11,
 Node 24), 32 streams × 256 KiB at 5% datagram loss, 3 trials per row, every
 moving stream byte-exact: 24.7–25.7 MiB of working set for 0, 1, 2, 4, 8 and 16
-stalled streams of 32, over an idle relay's 8–9.5 MiB. Windows working-set
-numbers, comparable only with each other. The "about 30 MiB per stalled stream"
+stalled streams of 32, over an idle relay's 8–9.5 MiB. Trust the CI bench host
+for throughput and the device rows for the shape of the memory: a Windows
+working set and a Linux `/proc` reading are different instruments, not the same
+number. The "about 30 MiB per stalled stream"
 this section first carried (32.2 MiB against 61.8 MiB) was the bench and not the
 relay (`wayfarer#87`).
 
