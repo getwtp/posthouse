@@ -3,12 +3,13 @@
 //! There is no browser carrier yet — that is the next thread — so the evidence
 //! that the relay serves WebTransport is a Rust client written here. It
 //! transfers a deterministic payload through an echo origin over a WebTransport
-//! carrier, can stall one stream's reads on purpose, and can be told to offer
-//! the wrong thing so the refusal path is exercised on the real wire.
+//! carrier, can stall one stream's reads on purpose — or several, so a bench
+//! can sweep a stall count — and can be told to offer the wrong thing so the
+//! refusal path is exercised on the real wire.
 //!
 //! ```sh
 //! posthouse-wt-client --url=https://127.0.0.1:4433 --cert-hash=a0:… --host=127.0.0.1 \
-//!     --port=9000 --bytes=1048576 --streams=4 [--stall=4] [--omit-carrier] [--version=1]
+//!     --port=9000 --bytes=1048576 --streams=4 [--stall=4] [--stall=1,2] [--omit-carrier] [--version=1]
 //! ```
 
 mod carrier;
@@ -107,7 +108,15 @@ async fn main() {
     let streams: usize = flag(&args, "streams")
         .and_then(|v| v.parse().ok())
         .unwrap_or(1);
-    let stall: Option<usize> = flag(&args, "stall").and_then(|v| v.parse().ok());
+    // 1-based stream indices whose reads never start, so their writers park at
+    // the relay. A comma list, because `bench/coupling-wt.mjs` sweeps a count.
+    let stalled: Vec<usize> = flag(&args, "stall")
+        .map(|v| {
+            v.split(',')
+                .filter_map(|item| item.trim().parse().ok())
+                .collect()
+        })
+        .unwrap_or_default();
     let expect: Option<u16> = flag(&args, "expect-version").and_then(|v| v.parse().ok());
     let timeout: u64 = flag(&args, "timeout-ms")
         .and_then(|v| v.parse().ok())
@@ -304,7 +313,7 @@ async fn main() {
     let mut ids = Vec::new();
     for index in 0..streams {
         let id = client.open(&host, port).expect("open");
-        if stall == Some(index + 1) {
+        if stalled.contains(&(index + 1)) {
             link.stall(id);
         }
         ids.push(id);
@@ -314,7 +323,6 @@ async fn main() {
     let payload = pattern();
     let mut sent = vec![0usize; streams];
     let mut finished = vec![false; streams];
-    let stalled = stall.unwrap_or(usize::MAX);
     let mut buf = vec![0u8; 32 * 1024];
 
     loop {
@@ -323,12 +331,12 @@ async fn main() {
         }
         let mut progress = false;
 
-        // Read every stream but the stalled one. The stalled stream's own
+        // Read every stream but the stalled ones. A stalled stream's own
         // WebTransport stream is never read, so its writer at the relay parks
         // and its WTP credit runs out, while its neighbours carry on.
         for (index, id) in ids.iter().enumerate() {
             let id = *id;
-            if index + 1 == stalled {
+            if stalled.contains(&(index + 1)) {
                 continue;
             }
             loop {
@@ -377,7 +385,7 @@ async fn main() {
         link.send(client.take()).await.expect("frames");
 
         let complete = (0..streams)
-            .filter(|i| *i + 1 != stalled)
+            .filter(|i| !stalled.contains(&(*i + 1)))
             .all(|i| client.stream(ids[i]).map(|s| s.1).unwrap_or(0) >= bytes);
         if complete {
             break;
@@ -422,9 +430,15 @@ async fn main() {
         total,
         started.elapsed().as_millis(),
         report.join(","),
-        stall
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| "none".into())
+        if stalled.is_empty() {
+            "none".to_string()
+        } else {
+            stalled
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        }
     );
     link.close().await;
 }
