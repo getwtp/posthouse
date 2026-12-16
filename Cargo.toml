@@ -36,6 +36,12 @@ getrandom = "0.2"
 # "Dependencies" for what it buys and the fallback.
 wtransport = "0.7"
 
+[features]
+# A counting global allocator for bench/profile's allocator measurement. Off by
+# default: it exists to count allocations per frame, not to time anything, and a
+# binary that counts is slower than the one users run.
+alloc-stats = []
+
 [dev-dependencies]
 # Reads `spec/vectors.json` in the tests. Test-only, like the `wtp` crate's own
 # vectors suite; nothing on the data path sees it.
