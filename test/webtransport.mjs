@@ -106,6 +106,21 @@ function wtClientHandle(relay, args, { url } = {}) {
   return { child, done, output: () => `${out}${err}` };
 }
 
+/// Polls the address until a client is accepted again: the relay releases a
+/// carrier asynchronously, so a single attempt right after a close is a race
+/// and not a bound. Returns the elapsed milliseconds, or `null` if the budget
+/// ran out — which is what a carrier held for the idle timeout looks like.
+async function acceptedWithin(relay, base, budgetMs) {
+  const started = Date.now();
+  while (Date.now() - started < budgetMs) {
+    const run = await wtClient(relay, [...base, "--bytes=4096", "--streams=1"], {
+      timeout: 8000,
+    });
+    if (run.code === 0) return Date.now() - started;
+  }
+  return null;
+}
+
 async function echoOrigin() {
   const server = net.createServer((socket) => {
     socket.on("error", () => {});
@@ -394,14 +409,7 @@ try {
       const vanished = wtClientHandle(tight, [...base, "--bytes=262144", "--streams=2"]);
       await new Promise((resolve) => setTimeout(resolve, 1200));
       vanished.child.kill();
-      const goneAt = Date.now();
-      let released = null;
-      for (let attempt = 1; attempt <= 24 && released === null; attempt++) {
-        const retry = await wtClient(tight, [...base, "--bytes=4096", "--streams=1"], {
-          timeout: 8000,
-        });
-        if (retry.code === 0) released = Date.now() - goneAt;
-      }
+      const released = await acceptedWithin(tight, base, 6000);
       assert.ok(released !== null, "the address was never released after the peer vanished");
       assert.ok(
         released < 2000,
@@ -431,16 +439,17 @@ try {
       assert.equal(run.code, 0, `clean-close run failed: ${run.out}${run.err}`);
       const clean = Date.now() - started;
       assert.ok(clean < 3000, `a clean close took ${clean} ms, which is not the bound`);
-      const nextAt = Date.now();
-      const next = await wtClient(tight, [...base, "--bytes=65536", "--streams=1"]);
-      assert.equal(
-        next.code,
-        0,
-        `the cleanly closed carrier still held the address: ${next.out}${next.err}`,
+      // The carrier must really be gone once the client has closed: with a cap
+      // of one, its address is the observation, polled because the release is
+      // asynchronous and a single attempt would be a race.
+      const released = await acceptedWithin(tight, base, 6000);
+      assert.ok(
+        released !== null,
+        "the cleanly closed carrier still held the address, which is the idle timeout",
       );
       ok(
         "a client that closes cleanly is not delayed by the bound",
-        `${clean} ms run, the next carrier accepted after ${Date.now() - nextAt} ms`,
+        `${clean} ms run, the next carrier accepted after ${released} ms`,
       );
     } finally {
       tight.child.kill();
