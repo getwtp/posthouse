@@ -136,14 +136,14 @@ documents each piece where it does it:
   open when it is sent.** The relay pins a stream from the `CONNECT` and writes
   that stream's frames on its QUIC stream; a client that never opens the stream
   waits forever for data the relay is holding.
-- **`carrier` repeated once per value.** The pinned `wtp` client packs all
-  carriers into one capability entry with several value bytes. Draft 02 §3.5
-  requires one entry per value and posthouse reads it that way, so a crate-built
-  WebTransport client is refused with `ERROR`/`PROTOCOL_VIOLATION` — "webtransport
-  is not in the offered carriers". `repeated_carrier_caps` rewrites that one
-  field in the client's first `HELLO`; the rest of the bytes are the crate's.
-  **This is a defect in the pinned client, not in posthouse**, and it means the
-  browser path cannot attach a WebTransport carrier until it is fixed upstream.
+- **`carrier` repeated once per value — the crate's job, not the harness's.**
+  Draft 02 §3.5 requires one entry per value and posthouse reads it that way, so
+  a client that packs several values into one entry is refused with
+  `ERROR`/`PROTOCOL_VIOLATION` — "webtransport is not in the offered carriers".
+  That was the `wtp` v1.7.0 client, and this harness carried a
+  `repeated_carrier_caps` rewrite that split the entry before `HELLO` went out.
+  `wtp` v1.8.0 writes the split offer itself, so the rewrite is deleted and the
+  `HELLO` is the crate's own bytes.
 
 ## What is deliberately not measured
 

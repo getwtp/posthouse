@@ -14,8 +14,6 @@ use wtransport::tls::Sha256Digest;
 use wtransport::{ClientConfig, Connection, Endpoint, SendStream};
 
 use wtp::frame::PREFACE;
-use wtp::wire::caps::{self, Cap, Encoding};
-use wtp::wire::hello;
 use wtp::{Client, Config};
 
 /// The largest frame this harness sends or accepts: the relay's `max_frame`.
@@ -156,9 +154,11 @@ impl Wt {
                 .await
                 .map_err(|err| format!("preface: {err}"))?;
             self.preface_sent = true;
-            let hello = repeated_carrier_caps(&out[PREFACE.len()..])?;
+            // The client's own offer goes out verbatim: since `wtp` v1.8.0 it
+            // writes one `carrier` entry per value (§3.5), which is the shape
+            // this relay reads. Nothing rewrites the HELLO any more.
             self.control
-                .write_all(&hello)
+                .write_all(&out[PREFACE.len()..])
                 .await
                 .map_err(|err| format!("hello: {err}"))?;
             return Ok(());
@@ -322,51 +322,6 @@ fn whole_frames(held: &mut Vec<u8>) -> Result<Vec<Vec<u8>>, String> {
     }
     held.drain(..offset);
     Ok(ready)
-}
-
-/// §3.5.1: "`u8`, may repeat. Repeat the entry once per value." The pinned `wtp`
-/// client packs every carrier into one entry with several value bytes, which the
-/// spec does not allow and a conformant relay does not read (§3.5.1: the carrier
-/// a `HELLO` arrives on must be in the list its sender advertises). This rewrites
-/// the client's first `HELLO` so the harness is a conformant WebTransport peer;
-/// the bytes are otherwise the crate's own. wayfarer#83's rule — check the
-/// harness before believing the number — is why this is a documented rewrite and
-/// not a relay change made to make a measurement pass.
-fn repeated_carrier_caps(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let parsed =
-        wtp::frame::parse_frame(bytes, 65_536).map_err(|err| format!("hello parse: {err}"))?;
-    let Some((frame, used)) = parsed else {
-        return Err("the first output after the preface was not a whole frame".into());
-    };
-    if frame.kind != wtp::frame::HELLO {
-        return Err("the first output after the preface was not a HELLO".into());
-    }
-    let mut offer =
-        hello::decode(frame.payload, Encoding::V1).map_err(|err| format!("hello decode: {err}"))?;
-    let mut caps = Vec::with_capacity(offer.caps.len() + 2);
-    for cap in offer.caps.drain(..) {
-        if cap.id == caps::CARRIER && cap.value.len() > 1 {
-            for value in cap.value {
-                caps.push(Cap::new(caps::CARRIER, cap.required, &[value]));
-            }
-        } else {
-            caps.push(cap);
-        }
-    }
-    offer.caps = caps;
-    let payload =
-        hello::encode(&offer, Encoding::V1).map_err(|err| format!("hello encode: {err}"))?;
-    let mut framed = Vec::with_capacity(payload.len() + 8);
-    wtp::frame::put_frame(&mut framed, wtp::frame::HELLO, 0, 0, &payload);
-    // The client queued exactly one frame here; anything after it would be
-    // dropped, so say so rather than silently losing it.
-    if used != bytes.len() {
-        return Err(format!(
-            "the first output carried {} bytes after HELLO",
-            bytes.len() - used
-        ));
-    }
-    Ok(framed)
 }
 
 #[cfg(test)]

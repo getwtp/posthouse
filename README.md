@@ -116,7 +116,7 @@ one, what it buys, and what happens without it:
 
 | Crate | Buys | Fallback if unavailable |
 |---|---|---|
-| `wtp` (git tag `v1.7.0`) | The wire codec, the frame constants and the v1/v2 `HELLO`/caps/CONNECT codecs — this crate reimplements none of them. | Vendor `wtp`'s `frame`/`wire` modules into this crate. That is a fork of the contract, so the alternative is worse: the relay would stop being provably the same wire. |
+| `wtp` (git tag `v1.8.0`) | The wire codec, the frame constants and the v1/v2 `HELLO`/caps/CONNECT codecs — this crate reimplements none of them. | Vendor `wtp`'s `frame`/`wire` modules into this crate. That is a fork of the contract, so the alternative is worse: the relay would stop being provably the same wire. |
 | `tokio` (`rt-multi-thread`, `net`, `sync`, `time`, `io-util`) | One task per carrier and one per stream over epoll/IOCP, bounded channels as the backpressure primitive, timers for idle and grace. | Thread per carrier plus thread per stream with blocking sockets: the same state machine, roughly 2 threads per stream, no epoll; viable to a few hundred streams and more memory per stream (8 MiB stacks unless tuned). |
 | `tokio-tungstenite` | The WebSocket server handshake (SHA-1 accept key, subprotocol selection), RFC 6455 framing, and the `Bytes` its messages are made of — a pooled frame reaches the sink through `Bytes::from_owner` and comes back when the sink drops it. | ~150 lines of handshake plus our own framing; it is the part of a WebSocket that is easiest to get subtly wrong, which is why it is a dependency rather than code. |
 | `futures-util` (`sink`) | `Sink`/`Stream` combinators used by `tokio-tungstenite`. | Comes with `tokio-tungstenite`'s API; no real alternative. |
@@ -125,6 +125,16 @@ one, what it buys, and what happens without it:
 
 Test-only: `serde_json`, to read `spec/vectors.json` in `tests/vectors.rs`. It is
 not on the data path.
+
+`wtp`'s `carrier` capability is one registry entry per value, on both sides:
+this relay advertises `carrier` three times — `1`, `3`, and (v2 only) `4` — and
+reads a client's offer the same way. A datagram-capable client built on
+`v1.7.0` packed all three values into one entry instead, which §3.5 forbids and
+this relay reads as no carrier at all, so `bench/profile`'s WebTransport client
+carried a `repeated_carrier_caps` rewrite that split that one entry before
+`HELLO` went out. `v1.8.0` writes the split offer itself, so the rewrite is
+deleted: the generator sends the crate's bytes verbatim and the relay accepts
+the attach.
 
 ## The data path, and where the copies are
 
