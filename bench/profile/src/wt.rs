@@ -18,6 +18,14 @@ use wtp::wire::caps::{self, Cap, Encoding};
 use wtp::wire::hello;
 use wtp::{Client, Config};
 
+/// The largest frame this harness sends or accepts: the relay's `max_frame`.
+const MAX_FRAME: usize = 65_536;
+
+/// The most bytes a frame header can take: kind, flags, and two five-byte
+/// varints. Bytes a parse fails on below this are a frame that has not finished
+/// arriving.
+const MAX_HEADER: usize = 12;
+
 pub type ClientEndpoint = Endpoint<ClientSide>;
 
 pub fn endpoint(digest: Sha256Digest) -> Result<ClientEndpoint, String> {
@@ -35,6 +43,7 @@ pub fn endpoint(digest: Sha256Digest) -> Result<ClientEndpoint, String> {
 enum Incoming {
     Preface,
     Bytes(Vec<u8>),
+    Fault(String),
 }
 
 pub struct Wt {
@@ -91,7 +100,14 @@ impl Wt {
                         return;
                     }
                 }
-                for frame in whole_frames(&mut held) {
+                let frames = match whole_frames(&mut held) {
+                    Ok(frames) => frames,
+                    Err(why) => {
+                        let _ = tx.send(Incoming::Fault(why)).await;
+                        return;
+                    }
+                };
+                for frame in frames {
                     if tx.send(Incoming::Bytes(frame)).await.is_err() {
                         return;
                     }
@@ -208,7 +224,14 @@ impl Wt {
                     break;
                 }
                 held.extend_from_slice(&chunk[..n]);
-                for frame in whole_frames(&mut held) {
+                let frames = match whole_frames(&mut held) {
+                    Ok(frames) => frames,
+                    Err(why) => {
+                        let _ = tx.send(Incoming::Fault(why)).await;
+                        return;
+                    }
+                };
+                for frame in frames {
                     if tx.send(Incoming::Bytes(frame)).await.is_err() {
                         return;
                     }
@@ -249,6 +272,7 @@ impl Wt {
                         .map_err(|err| format!("on_bytes: {err}"))?;
                     return Ok(true);
                 }
+                Ok(Some(Incoming::Fault(why))) => return Err(why),
                 Ok(None) => return Err("the carrier's readers all ended".into()),
                 Err(_) => return Ok(false),
             }
@@ -263,23 +287,41 @@ impl Wt {
 }
 
 /// §3.5.1 gives each WTP stream its own transport stream, so a read returns
-/// whatever that stream had ready — which may end in the middle of a frame. The
-/// client state machine parses one concatenated byte stream per carrier, so a
-/// partial frame must not be handed to it beside another stream's bytes: whole
-/// frames are released here and the remainder waits for the next read.
-fn whole_frames(held: &mut Vec<u8>) -> Vec<Vec<u8>> {
+/// whatever that stream had ready — which may end in the middle of a frame, or
+/// even in the middle of a frame header. The client state machine parses one
+/// concatenated byte stream per carrier, so a partial frame must not be handed
+/// to it beside another stream's bytes: whole frames are released here and the
+/// remainder stays in `held` until the rest of it arrives.
+///
+/// A frame that cannot be decoded *with a full header in hand* is a real parse
+/// error, and it is returned rather than swallowed: a reader that quietly gave
+/// up used to leave one QUIC stream delivering nothing for the rest of the
+/// session, which the relay sees as a flow-control window that is never
+/// replenished (posthouse#5).
+fn whole_frames(held: &mut Vec<u8>) -> Result<Vec<Vec<u8>>, String> {
     let mut ready = Vec::new();
-    loop {
-        match wtp::frame::parse_frame(held, 65_536) {
-            Ok(Some((_, used))) => ready.push(held.drain(..used).collect()),
+    let mut offset = 0usize;
+    while offset < held.len() {
+        match wtp::frame::parse_frame(&held[offset..], MAX_FRAME) {
+            Ok(Some((_, used))) => {
+                ready.push(held[offset..offset + used].to_vec());
+                offset += used;
+            }
             Ok(None) => break,
-            Err(_) => {
-                held.clear();
-                break;
+            Err(err) => {
+                // `parse_frame` reports a header it has only part of as a
+                // truncated varint, so a short tail is "not yet", not "wrong".
+                if held.len() - offset < MAX_HEADER {
+                    break;
+                }
+                return Err(format!(
+                    "a carrier stream carried bytes that are not a frame: {err}"
+                ));
             }
         }
     }
-    ready
+    held.drain(..offset);
+    Ok(ready)
 }
 
 /// §3.5.1: "`u8`, may repeat. Repeat the entry once per value." The pinned `wtp`
@@ -325,4 +367,132 @@ fn repeated_carrier_caps(bytes: &[u8]) -> Result<Vec<u8>, String> {
         ));
     }
     Ok(framed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wtp::frame as wf;
+
+    fn frame_of(kind: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        wf::put_frame(&mut out, kind, 0, stream, payload);
+        out
+    }
+
+    /// A burst shaped like the relay's: a data frame for one stream, an end of
+    /// stream, and a window on the control channel.
+    fn burst() -> Vec<u8> {
+        let mut bytes = frame_of(wf::DATA, 3, &[7u8; 40]);
+        bytes.extend_from_slice(&frame_of(wf::FIN, 3, &[]));
+        bytes.extend_from_slice(&frame_of(wf::WINDOW, 0, &[0x00, 0x02, 0x00, 0x00]));
+        bytes
+    }
+
+    /// The bytes of every frame handed on, in order.
+    fn delivered(bytes: &[u8], split: usize) -> (Vec<u8>, Vec<u8>) {
+        let mut held = Vec::new();
+        let mut out = Vec::new();
+        let mut fronts = Vec::new();
+        for chunk in [&bytes[..split], &bytes[split..]] {
+            held.extend_from_slice(chunk);
+            let frames = whole_frames(&mut held).expect("a split frame is not a fault");
+            for frame in frames {
+                out.extend_from_slice(&frame);
+                fronts.push(frame);
+            }
+        }
+        (out, held)
+    }
+
+    /// The read that ends inside a frame header was the whole of posthouse#5: the
+    /// old reassembly dropped the buffer on `Err`, so every later byte of that
+    /// carrier stream was framed against a byte that was not a frame start.
+    #[test]
+    fn a_frame_split_anywhere_is_delivered_whole() {
+        let bytes = burst();
+        for split in 0..=bytes.len() {
+            let (out, held) = delivered(&bytes, split);
+            assert!(
+                held.is_empty(),
+                "nothing is left over after a split at {split}"
+            );
+            assert_eq!(
+                out, bytes,
+                "the bytes are the frames, unchanged, split at {split}"
+            );
+        }
+    }
+
+    /// A carrier stream delivers one frame at a time as far as the state machine
+    /// is concerned: the frames must not be glued back together, or the client
+    /// cannot route them by stream id.
+    #[test]
+    fn every_frame_is_handed_on_alone() {
+        let bytes = burst();
+        let mut held = bytes.clone();
+        let frames = whole_frames(&mut held).expect("a whole burst parses");
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames.concat(), bytes);
+        assert!(frames[0].starts_with(&[wf::DATA]));
+    }
+
+    /// `parse_frame` says `Err` for a header it has only part of, so the reader
+    /// cannot treat every `Err` as a fault: the bytes have to stay and wait.
+    #[test]
+    fn a_partial_header_is_not_a_fault() {
+        let frame = frame_of(wf::DATA, 128, &[1u8; 8]);
+        for take in 1..MAX_HEADER {
+            let mut held = frame[..take].to_vec();
+            let frames = whole_frames(&mut held).expect("not yet, not wrong");
+            assert!(frames.is_empty(), "nothing whole in {} bytes", take);
+            assert_eq!(
+                held,
+                &frame[..take],
+                "the bytes wait for the rest at {take}"
+            );
+        }
+    }
+
+    /// The incident itself, named: a read that ended after the two bytes
+    /// `kind` and `flags` used to drop the buffer and leave the rest of the
+    /// carrier stream framed against the wrong byte for ever (posthouse#5: the
+    /// carrier then waits on a window that is never replenished).
+    #[test]
+    fn a_read_split_after_the_first_two_header_bytes_waits() {
+        let frame = frame_of(wf::WINDOW, 0, &[0x00, 0x01, 0x00, 0x00]);
+        let mut held = frame[..2].to_vec();
+        let frames = whole_frames(&mut held).expect("half a header is not a fault");
+        assert!(frames.is_empty(), "nothing whole in two bytes");
+        assert_eq!(held, &frame[..2], "the two bytes wait for the rest");
+        // The rest arriving finishes the frame, and nothing behind it is lost.
+        held.extend_from_slice(&frame[2..]);
+        let frames = whole_frames(&mut held).expect("now it parses");
+        assert_eq!(frames, vec![frame]);
+        assert!(held.is_empty());
+    }
+
+    /// Bytes that are not a frame are said out loud once a full header is here,
+    /// rather than dropped in silence while the stream stops delivering.
+    #[test]
+    fn bytes_that_are_not_a_frame_are_an_error() {
+        // A varint that never ends, past a full header's worth of bytes.
+        let mut held = vec![wf::DATA, 0x00];
+        held.extend_from_slice(&[0x80; 16]);
+        let err = whole_frames(&mut held).expect_err("malformed header");
+        assert!(
+            err.contains("not a frame"),
+            "the error says what happened: {err}"
+        );
+    }
+
+    /// The payload of a frame that is still arriving is not an error either: its
+    /// header said how long it is, so the reader knows to wait.
+    #[test]
+    fn a_partial_payload_is_not_a_fault() {
+        let frame = frame_of(wf::DATA, 5, &[9u8; 4096]);
+        let mut held = frame[..2000].to_vec();
+        assert!(whole_frames(&mut held).expect("not yet").is_empty());
+        assert_eq!(held.len(), 2000);
+    }
 }
