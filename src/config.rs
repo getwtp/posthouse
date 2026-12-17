@@ -190,4 +190,23 @@ impl Config {
             self.init_stream_window,
         )
     }
+
+    /// The largest WebSocket carrier message this relay will read, in bytes.
+    ///
+    /// §2: one carrier message may hold any number of frames and senders SHOULD
+    /// coalesce, so this cannot be one frame's worth — a client that packs its
+    /// window into a burst would be refused for using the wire well. It is a
+    /// multiple of [`Config::max_frame`] with a floor of one mebibyte, which is
+    /// the reference relay's own bound (`relay/src/relay.mjs`:
+    /// `Math.max(maxFrame * 32, 1 << 20)`): 2 MiB at the defaults, with the
+    /// `32` large enough that a full receive window of `DATA` leaves room for
+    /// the control frames that go with it.
+    ///
+    /// This is the transport's bound and it is the only one: `max_frame` bounds
+    /// a *frame*, and nothing bounds a message but this. A relay that left it to
+    /// the WebSocket library's default (64 MiB) would let a peer make the
+    /// process hold 64 MiB per carrier before the first frame was decoded.
+    pub fn ws_message_limit(&self) -> usize {
+        (self.max_frame as usize * 32).max(1 << 20)
+    }
 }
