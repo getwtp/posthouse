@@ -15,8 +15,89 @@
 //! the relay's own number, whichever is smaller.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use crate::session::{StreamId, StreamKind};
+
+/// The bytes one session may hold for a resumption, across every stream it
+/// serves: the memory bound that resumption costs, and the one number a peer's
+/// `WINDOW` cannot push through (posthouse#28).
+///
+/// It is a cap on what is *retained*, not on what may be granted. A client may
+/// legitimately grant up to 2^31−1 on a stream or on the session window (§7.4,
+/// §9.3), and what it grants is exactly what the relay may have to hold until
+/// the client confirms it — so the bound that means anything is the retained
+/// bytes themselves, not the credit that asks for them.
+///
+/// The budget is one counter, reserved before a chunk joins a replay buffer and
+/// released when the client confirms it or the stream goes away, so a session
+/// can approach the cap but never pass it. What happens at the cap is the
+/// session's remedy: the stream holding the most bytes is ended with
+/// `RESET`/`INTERNAL` and its bytes are freed, and the stream told so is the one
+/// that lost, not a peer left guessing.
+#[derive(Debug)]
+pub struct Budget {
+    cap: usize,
+    used: AtomicUsize,
+}
+
+impl Budget {
+    pub fn new(cap: usize) -> Arc<Self> {
+        Arc::new(Self {
+            cap,
+            used: AtomicUsize::new(0),
+        })
+    }
+
+    /// Reserves `bytes` of retention. `false` when the session has no room for
+    /// them, and nothing is reserved in that case.
+    pub fn reserve(&self, bytes: usize) -> bool {
+        let mut used = self.used.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = used.checked_add(bytes) else {
+                return false;
+            };
+            if next > self.cap {
+                return false;
+            }
+            match self
+                .used
+                .compare_exchange_weak(used, next, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => return true,
+                Err(now) => used = now,
+            }
+        }
+    }
+
+    /// Gives `bytes` back: the client confirmed them, or the stream they were
+    /// held for is gone.
+    pub fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut used = self.used.load(Ordering::Relaxed);
+        loop {
+            let next = used.saturating_sub(bytes);
+            match self
+                .used
+                .compare_exchange_weak(used, next, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => return,
+                Err(now) => used = now,
+            }
+        }
+    }
+
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+}
 
 /// What is known about a stream that has no carrier left: enough to answer a
 /// later `RESUME` (§7.2), and no more. No socket, no task, no queue.

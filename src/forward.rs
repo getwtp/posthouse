@@ -27,7 +27,9 @@ use wtp::code::*;
 use crate::address;
 use crate::config::{Config, CHUNK};
 use crate::sched::Gate;
-use crate::session::{CarrierId, CarrierMsg, Session, StreamCtl, StreamId, StreamSlot};
+use crate::session::{
+    retention_reason, CarrierId, CarrierMsg, Eviction, Session, StreamCtl, StreamId, StreamSlot,
+};
 
 /// What a `CONNECT` asked for: an address the client already resolved, or a name
 /// the relay has to resolve and judge.
@@ -262,12 +264,62 @@ async fn forward(mut stream: Stream, socket: TcpStream) {
                     break;
                 }
                 if stream.resume {
-                    stream
-                        .slot
-                        .ledger
-                        .lock()
-                        .expect("ledger")
-                        .read_from_origin(bytes);
+                    let mut held = bytes;
+                    let mut ended = false;
+                    loop {
+                        // The guard is dropped before the arms below await: a
+                        // lock held across a carrier write is a parked stream
+                        // holding the ledger its task needs.
+                        let stored = stream
+                            .slot
+                            .ledger
+                            .lock()
+                            .expect("ledger")
+                            .read_from_origin(held);
+                        match stored {
+                            Ok(()) => break,
+                            Err(bytes) => {
+                                held = bytes;
+                                // §7.4, §8.4: the session is at its retention
+                                // cap. Its remedy is that the stream holding the
+                                // most bytes is ended and freed — this one when
+                                // it is that stream — rather than the session
+                                // growing past the documented number.
+                                match stream.session.evict_for_retention(stream.id) {
+                                    Eviction::Stream(victim, slot) => {
+                                        slot.route
+                                            .send_or_drop(CarrierMsg::Reset {
+                                                id: victim,
+                                                code: INTERNAL,
+                                                reason: retention_reason(
+                                                    stream.cfg.session_retained_cap,
+                                                ),
+                                            })
+                                            .await;
+                                    }
+                                    Eviction::Requesting | Eviction::Nothing => {
+                                        stream.slot.ledger.lock().expect("ledger").clear();
+                                        let reason =
+                                            retention_reason(stream.cfg.session_retained_cap);
+                                        stream
+                                            .slot
+                                            .route
+                                            .send(CarrierMsg::Reset {
+                                                id: stream.id,
+                                                code: INTERNAL,
+                                                reason,
+                                            })
+                                            .await;
+                                        ended = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if ended {
+                        break;
+                    }
                 }
             }
         }

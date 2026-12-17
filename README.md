@@ -168,9 +168,10 @@ Every queue is a fixed cap; nothing grows per frame or per stream.
 | Streams per carrier | 256 by default (§11), and the client's own `max_streams` if smaller | Negotiated per carrier. |
 | Carriers per session | 4 | Policy, not negotiated (§8.1). |
 | Sessions | 4096, then `ERROR`/`THROTTLED` | Bounds the token table. |
-| Unconfirmed bytes per carrier | the carrier's session window: 8 MiB at the default, never past 2^31−1 (`ERROR`/`FLOW_CONTROL_ERROR`), charged for every `DATA` byte as it is written | Every unconfirmed byte is charged to both its stream's window and the carrier's session window, so the session window is the number that covers a whole carrier's streams at once — the sum of their replay buffers cannot exceed it. It is enforced on every stream, not only on stream 0, since posthouse#28. |
-| Retained streams after a carrier loss | 64 streams and 8 MiB per session (`retained_streams`, `retained_bytes`, the latter clamped to `max_streams × init_stream_window`) | §8.4's budgets. A stream kept for a resume is a record plus its replay buffer; a session over either budget gives up its oldest streams, so what is held for a resume can never grow past 8 MiB however much was in flight. |
-| Replay buffer per stream | the bytes read from the origin and not yet confirmed by the client's `WINDOW`: at most the credit that stream has been granted — its negotiated window, raised by `WINDOW`, never past 2^31−1 — plus what the stream's queue and the carrier's channel hold (see the row above it) | A sender cannot exceed the credit it was granted, so the buffer is bounded by negotiation rather than by a policy number of its own (§7.4, §9.4). A client that grants credit as it consumes, which is what §7 asks, keeps this at one stream window (256 KiB); one that grants the whole 2^31−1 up front is given that credit and the relay holds every byte the origin delivers until the client confirms it. The ceiling is what makes that a number: draft 01 §7 resets a stream whose window would pass 2^31−1, and draft 02 §9.3 gives the session window the same ceiling. |
+| Unconfirmed bytes per carrier | the carrier's session window: 8 MiB at the default, raised by the client's stream-0 `WINDOW`, never past 2^31−1 (`ERROR`/`FLOW_CONTROL_ERROR`), charged for every `DATA` byte as it is written | What one carrier may have in flight to the client. It bounds the wire, not what the session keeps: bytes read from an origin are held for a resume whether or not the carrier's window has room to send them, so the number that bounds what a peer can make the relay retain is the per-session row below. The ceiling is draft 02 §9.3's, and it is enforced on every stream, not only on stream 0, since posthouse#28. |
+| Retained streams after a carrier loss | 64 streams and 8 MiB per session (`retained_streams`, `retained_bytes`, the latter clamped to `max_streams × init_stream_window`) | §8.4's budgets. A stream kept for a resume is a record plus its replay buffer; a session over either budget gives up its oldest streams, so what is held for a carrier's grace window can never grow past 8 MiB however much was in flight — and it is inside the session's retention cap as well. |
+| Retained bytes per session | 96 MiB (`Config::session_retained_cap`, `SESSION_RETAINED_CAP`) across every stream the session serves, live and waiting for a resume together | This is the bound on what a peer's grant can make the relay retain. It is enforced on the bytes and not on the grant: a client may legitimately grant up to 2^31−1 on a stream window, and the relay holds what the origin delivers until the client confirms it, so a cap a single grant can push through would not be a cap. Every byte reserved for a replay buffer is charged here before it is held and released when the client confirms it or the stream goes away. At the cap the stream holding the most bytes is ended with `RESET`/`INTERNAL` naming the cap and its bytes are freed; the session and its other streams keep serving. One stream can reach this number and not pass it. |
+| Replay buffer per stream | the bytes read from the origin and not yet confirmed by the client's `WINDOW`: at most the credit that stream has been granted — its negotiated window, raised by `WINDOW`, never past 2^31−1 — plus what the stream's queue and the carrier's channel hold, and never more than the session's remaining retention (the row above) | A sender cannot exceed the credit it was granted, so the buffer is bounded by negotiation rather than by a policy number of its own (§7.4, §9.4). A client that grants credit as it consumes, which is what §7 asks, keeps this at one stream window (256 KiB); one that grants the whole 2^31−1 up front is given that credit and the relay holds every byte the origin delivers until the client confirms it — until the session's 96 MiB, which is what bounds this relay's memory whatever the grant. The ceiling is what makes the credit a number: draft 01 §7 resets a stream whose window would pass 2^31−1, and draft 02 §9.3 gives the session window the same ceiling. |
 | Data queued per WebTransport stream | 4 × 16 KiB frames (`STREAM_QUEUE`) | One stream's writer queue. A client that stops reading one stream fills it and the scheduler moves on; its WTP window (256 KiB) bounds the rest. |
 | Stream control frames per WebTransport stream | unbounded, one per `WINDOW`/`FIN`/`RESET` | A `WINDOW` is issued at most once per half-window of arrivals and its queue drains with the writer, so this holds a handful of small frames. It is separate from the data queue on purpose: a grant must never be dropped. |
 | Parked WebTransport streams per carrier | 256 (`max_streams`), a stream waiting for its `CONNECT` counts | A client that opens streams it never uses cannot cost more than this. |
@@ -179,14 +180,15 @@ Every queue is a fixed cap; nothing grows per frame or per stream.
 Worst case per session with defaults: 256 streams × (256 KiB inbound + 64 KiB read
 + 64 KiB frame in hand) ≈ 96 MiB, plus 4 carriers × (8 MiB queued + 4 MiB pooled
 frames) ≈ 144 MiB total. That figure counts a client that grants one stream
-window and confirms as it consumes; the hard bound on what any peer can make the
-relay hold for a resume is the session window of each carrier — 2^31−1 in the
-worst case a `WINDOW` can ask for, 8 MiB at the default — because every
-unconfirmed byte is charged to both ledgers and neither can pass the ceiling.
-That is the ceiling; the soak measured 15.6 MiB on the Windows device below and
-13.6 MiB on the CI bench host, because a transfer that is flowing never has
-every queue full at once. The Node reference's own process peaked at 114.0 MiB
-on the same CI run.
+window and confirms as it consumes. The hard bound on what *any* peer can make
+the relay retain for a resume is the per-session row above — 96 MiB of bytes the
+client has not confirmed, test-sized at the wire in `tests/retention_cap.rs` — not
+the protocol's 2^31−1 window ceiling. The ceiling is conformance: a client may
+legitimately grant it, and a 1 GiB grant reaches the 96 MiB cap and is ended there
+rather than the session growing to the grant. The soak measured 15.6 MiB on the
+Windows device below and 13.6 MiB on the CI bench host, because a transfer that is
+flowing never has every queue full at once. The Node reference's own process
+peaked at 114.0 MiB on the same CI run.
 
 ### Retention after a carrier closes is per carrier, not per session
 
@@ -463,7 +465,10 @@ its rate loses the association.
 - **Refusals that must not kill a session never do.** Every stream-scoped refusal
   is a `RESET` with a WTP code and a reason; only frame-level faults
   (`DATA` after `FIN`, a stream id reused) end the carrier, exactly as the Node
-  relay does. A window past §9.3's ceiling is the stream's fault and is a
+  relay does. A stream ended because the session reached its retention cap is one
+  of them: `RESET`/`INTERNAL` with the cap's number in the reason, because a relay
+  that cannot hold more is a local limit and not the peer's fault — the same code
+  a resume gets when the bytes it asks for were released. A window past §9.3's ceiling is the stream's fault and is a
   `RESET`/`FLOW_CONTROL_ERROR` on that stream — the one case where it is not is
   stream 0, which cannot be reset, and there the carrier is ended.
 - **The wire is `wtp`'s.** `src/codec.rs` composes frames out of `wtp::frame`; it

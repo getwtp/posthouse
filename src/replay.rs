@@ -13,18 +13,22 @@
 //! is what makes the retransmission in §7.4 possible without touching the origin
 //! socket again.
 //!
-//! Its size is not a policy choice. A sender cannot put more on the wire than the
-//! peer granted credit for, and the peer grants credit as it consumes, so
-//! `sent - consumed` is at most one stream window; `read - sent` is what the
-//! stream's own queue holds, bounded by the gate. The buffer is therefore bounded
-//! by the negotiated window plus one queue, and the session's total by
-//! `retained_bytes` (§8.4).
+//! Its size is not a policy choice, but it is bounded twice. Per stream, a sender
+//! cannot put more on the wire than the peer granted credit for, and the peer
+//! grants credit as it consumes, so `sent - consumed` is at most the credit the
+//! peer granted — up to the draft's 2^31−1 ceiling; `read - sent` is what the
+//! stream's own queue holds, bounded by the gate. Across the session, every byte
+//! in every buffer is reserved against one [`Budget`] — the documented 96 MiB —
+//! so one stream's grant can bring the session to that cap but not past it
+//! (posthouse#28, §7.4, §8.4).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use tokio_tungstenite::tungstenite::Bytes;
 
 use crate::config::CHUNK;
+use crate::retain::Budget;
 
 /// §7.2's entry flags.
 pub const FIN_RECEIVED: u8 = 0x01;
@@ -32,7 +36,7 @@ pub const FIN_SENT: u8 = 0x02;
 pub const RESET: u8 = 0x04;
 
 /// What one stream's resume entry has to say, from this side's point of view.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Ledger {
     /// Bytes received from the client, in order.
     recv: u32,
@@ -50,11 +54,24 @@ pub struct Ledger {
     /// carrier that dies first takes its queue with it (§7.4).
     origin_end: bool,
     reset: Option<u16>,
+    /// What this buffer's bytes are reserved against: the session's retention
+    /// budget. Shared by every ledger of one session.
+    budget: Arc<Budget>,
 }
 
 impl Ledger {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(budget: Arc<Budget>) -> Self {
+        Self {
+            recv: 0,
+            sent: 0,
+            consumed: 0,
+            buffer: VecDeque::new(),
+            fin_recv: false,
+            fin_sent: false,
+            origin_end: false,
+            reset: None,
+            budget,
+        }
     }
 
     /// Bytes read from the origin so far: the end of what this side holds.
@@ -88,11 +105,26 @@ impl Ledger {
     }
 
     /// Bytes the origin socket handed over: held until the client's credit says
-    /// it has them.
-    pub fn read_from_origin(&mut self, bytes: Bytes) {
-        if !bytes.is_empty() {
-            self.buffer.push_back(bytes);
+    /// it has them. `Err` returns the bytes unheld when the session has no
+    /// retention left for them — the caller makes room by ending the stream that
+    /// holds the most (or this one, when it is that stream).
+    pub fn read_from_origin(&mut self, bytes: Bytes) -> Result<(), Bytes> {
+        if bytes.is_empty() {
+            return Ok(());
         }
+        if !self.budget.reserve(bytes.len()) {
+            return Err(bytes);
+        }
+        self.buffer.push_back(bytes);
+        Ok(())
+    }
+
+    /// Drops what is held for a retransmission and gives the session its budget
+    /// back: a stream that has ended, been reset or been evicted will never be
+    /// asked to replay, so keeping its bytes is memory held for no answer.
+    pub fn clear(&mut self) {
+        self.budget.release(self.buffered());
+        self.buffer.clear();
     }
 
     /// One frame written to a carrier. A retransmission does not move the mark
@@ -101,8 +133,10 @@ impl Ledger {
         self.sent = self.sent.saturating_add(len).min(self.read());
     }
 
-    /// §7.4: the client consumed these bytes, so they never go out again.
-    pub fn consumed_credit(&mut self, len: u32) {
+    /// §7.4: the client consumed these bytes, so they never go out again. Returns
+    /// the number actually released, which is what the session's budget gets
+    /// back — zero once the buffer is already empty.
+    pub fn consumed_credit(&mut self, len: u32) -> u32 {
         let len = len.min(self.buffered() as u32);
         let mut left = len as usize;
         while left > 0 {
@@ -118,6 +152,8 @@ impl Ledger {
             }
         }
         self.consumed = self.consumed.saturating_add(len);
+        self.budget.release(len as usize);
+        len
     }
 
     pub fn client_fin(&mut self) {
@@ -141,8 +177,11 @@ impl Ledger {
         self.fin_sent || self.origin_end
     }
 
+    /// A stream that was reset never replays, so what it held is given back
+    /// here rather than at the end of the carrier that still holds the ledger.
     pub fn reset(&mut self, code: u16) {
         self.reset = Some(code);
+        self.clear();
     }
 
     /// What a resume may still need: everything at or above `offset`, in
@@ -208,6 +247,12 @@ impl Ledger {
     }
 }
 
+impl Drop for Ledger {
+    fn drop(&mut self) {
+        self.budget.release(self.buffered());
+    }
+}
+
 /// The ledgers a carrier serves, by stream: the carrier advances `sent` and
 /// trims on `WINDOW` in its own hot path, without reaching into the session
 /// table for every frame.
@@ -242,9 +287,9 @@ mod tests {
 
     #[test]
     fn the_buffer_gives_back_exactly_the_bytes_at_and_above_an_offset() {
-        let mut ledger = Ledger::new();
-        ledger.read_from_origin(bytes(3, b'a'));
-        ledger.read_from_origin(bytes(3, b'b'));
+        let mut ledger = Ledger::new(Budget::new(usize::MAX));
+        ledger.read_from_origin(bytes(3, b'a')).expect("room");
+        ledger.read_from_origin(bytes(3, b'b')).expect("room");
         ledger.written(6);
         assert_eq!(ledger.buffered(), 6);
         // Everything from 0 is everything held.
@@ -258,8 +303,8 @@ mod tests {
 
     #[test]
     fn credit_advances_the_offset_the_client_confirms_and_nothing_below_it_is_sent_again() {
-        let mut ledger = Ledger::new();
-        ledger.read_from_origin(bytes(4, b'x'));
+        let mut ledger = Ledger::new(Budget::new(usize::MAX));
+        ledger.read_from_origin(bytes(4, b'x')).expect("room");
         ledger.written(4);
         assert_eq!(ledger.sent(), 4);
         ledger.consumed_credit(4);
@@ -273,8 +318,8 @@ mod tests {
 
     #[test]
     fn an_offset_above_what_was_ever_sent_is_impossible() {
-        let mut ledger = Ledger::new();
-        ledger.read_from_origin(bytes(8, b'y'));
+        let mut ledger = Ledger::new(Budget::new(usize::MAX));
+        ledger.read_from_origin(bytes(8, b'y')).expect("room");
         ledger.written(4);
         // 5 is above the high-water mark: §7.4's protocol fault.
         assert!(ledger.replay_from(5).is_none());
@@ -282,8 +327,8 @@ mod tests {
 
     #[test]
     fn a_retransmission_does_not_move_the_sent_mark() {
-        let mut ledger = Ledger::new();
-        ledger.read_from_origin(bytes(4, b'z'));
+        let mut ledger = Ledger::new(Budget::new(usize::MAX));
+        ledger.read_from_origin(bytes(4, b'z')).expect("room");
         ledger.written(4);
         assert_eq!(ledger.sent(), 4);
         // The client reports it got nothing; the bytes go out again, and the
@@ -293,10 +338,42 @@ mod tests {
         assert_eq!(ledger.sent(), 4);
     }
 
+    /// The session's budget is what the buffer is bounded by, and it is given back
+    /// exactly when the bytes stop being held: on confirmation, on clear, and when
+    /// the ledger itself goes.
+    #[test]
+    fn the_buffer_reserves_from_the_session_budget_and_gives_it_back() {
+        let budget = Budget::new(10);
+        let mut ledger = Ledger::new(budget.clone());
+        assert!(ledger.read_from_origin(bytes(6, b'a')).is_ok());
+        assert_eq!(budget.used(), 6);
+        // Four more fit exactly; the next byte does not, and is handed back
+        // rather than held.
+        assert!(ledger.read_from_origin(bytes(4, b'b')).is_ok());
+        assert_eq!(budget.used(), 10);
+        let returned = ledger
+            .read_from_origin(bytes(1, b'c'))
+            .expect_err("the budget is full");
+        assert_eq!(returned.len(), 1);
+        assert_eq!(ledger.buffered(), 10);
+        // The client confirming the first chunk frees exactly those bytes.
+        assert_eq!(ledger.consumed_credit(6), 6);
+        assert_eq!(budget.used(), 4);
+        assert!(ledger.read_from_origin(returned).is_ok());
+        assert_eq!(budget.used(), 5);
+        // A cleared ledger frees what it held, and so does dropping one.
+        ledger.clear();
+        assert_eq!(budget.used(), 0);
+        assert!(ledger.read_from_origin(bytes(3, b'd')).is_ok());
+        assert_eq!(budget.used(), 3);
+        drop(ledger);
+        assert_eq!(budget.used(), 0);
+    }
+
     #[test]
     fn read_is_what_is_held_rather_than_what_was_written() {
-        let mut ledger = Ledger::new();
-        ledger.read_from_origin(bytes(10, b'q'));
+        let mut ledger = Ledger::new(Budget::new(usize::MAX));
+        ledger.read_from_origin(bytes(10, b'q')).expect("room");
         // Nothing written yet: the bytes are held, not sent, and the end of the
         // stream as the relay knows it is still 10.
         assert_eq!(ledger.sent(), 0);
