@@ -16,6 +16,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::carrier::link::{Link, WsLink};
 use crate::carrier::{CarrierChannel, Conn};
@@ -110,7 +111,16 @@ async fn handle_ws(shared: Arc<Shared>, socket: TcpStream, ip: IpAddr, permit: P
     // a fix: the Windows gap that run showed was the bench sampling the relay
     // through a PowerShell spawn (`bench/README.md`).
     let _ = socket.set_nodelay(true);
-    let Ok(ws) = tokio_tungstenite::accept_hdr_async(socket, on_upgrade).await else {
+    // §2: the transport's message bound is a policy number, not a library
+    // default. Everything below this decodes with `max_frame`, but a message is
+    // accumulated here first, so the only thing standing between a peer and
+    // 64 MiB of resident buffer per carrier is this.
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(shared.cfg.ws_message_limit()))
+        .max_frame_size(Some(shared.cfg.ws_message_limit()));
+    let Ok(ws) =
+        tokio_tungstenite::accept_hdr_async_with_config(socket, on_upgrade, Some(config)).await
+    else {
         return;
     };
     run_carrier(shared, ip, Link::Ws(WsLink::new(ws))).await;

@@ -239,6 +239,17 @@ impl Carrier {
         panic!("no frame of kind {kind:#04x} before the carrier went quiet: {seen:?}");
     }
 
+    /// Whether the relay has closed this carrier: the next thing the transport
+    /// says is a close, an error, or nothing at all. `false` when a message
+    /// arrived instead, which this consumed.
+    pub async fn closed(&mut self) -> bool {
+        match tokio::time::timeout(Duration::from_secs(5), self.ws.next()).await {
+            Ok(None) | Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) => true,
+            Ok(Some(Ok(_))) => false,
+            Err(_) => false,
+        }
+    }
+
     /// Drops the transport the way a lost network does: the socket closes and
     /// nothing is sent. What the relay sees is a carrier that died mid-stream.
     pub async fn lose(self) {
