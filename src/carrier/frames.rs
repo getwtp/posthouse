@@ -102,6 +102,41 @@ impl Conn {
                 }
             }
         }
+        // §7.1: the frames in the `RESUME`'s own message arrived before
+        // `RESUMED` was written. Only the ones that could put bytes on the wire
+        // twice wait: a `DATA` for a stream the `RESUME` named is refused and
+        // never processed, and a `CONNECT` is judged by its id — the resumed
+        // ones are already used ids (§8.5), any other is a new stream that must
+        // wait (§7.4). `PING`, `WINDOW`, a peer's `RESET` and the rest are
+        // processed normally below.
+        if self.resume_named.is_some() {
+            let named = self
+                .resume_named
+                .as_ref()
+                .is_some_and(|ids| ids.contains(&f.stream));
+            match f.kind {
+                wf::DATA if named => {
+                    let session = self.session.clone().expect("attached");
+                    session.end_stream(f.stream);
+                    self.refuse_stream(f.stream, "DATA before RESUMED").await;
+                    return Ok(());
+                }
+                wf::CONNECT => {
+                    let session = self.session.clone().expect("attached");
+                    if named {
+                        self.refuse(f.stream, INVALID_STREAM, "stream id already used")
+                            .await;
+                    } else {
+                        self.refuse(f.stream, PROTOCOL_VIOLATION, "CONNECT before RESUMED")
+                            .await;
+                    }
+                    // §8.5: the id is consumed whether or not a stream opened.
+                    session.consume_id(f.stream);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         match f.kind {
             wf::CONNECT => self.on_connect(f).await,
             wf::DATA => self.on_data(f).await,

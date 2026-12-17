@@ -161,6 +161,20 @@ impl Carrier {
         self.ws.send(message).await.expect("carrier write");
     }
 
+    /// Several frames in one message, exactly as draft 01 §2 allows a sender to
+    /// coalesce them (and exactly what a `RESUME` followed by the frames §7.1
+    /// refuses looks like on the wire).
+    pub async fn send_coalesced(&mut self, frames: &[&[u8]]) {
+        let mut message = Vec::new();
+        for frame in frames {
+            message.extend_from_slice(frame);
+        }
+        self.ws
+            .send(Message::binary(message))
+            .await
+            .expect("carrier write");
+    }
+
     /// Every frame in the next message the relay sends. Fails loudly on a
     /// timeout, so a test that waits for a frame the relay never writes says so
     /// instead of hanging.
@@ -279,6 +293,19 @@ pub fn fin(stream: u32) -> Vec<u8> {
 
 pub fn window(stream: u32, increment: u32) -> Vec<u8> {
     codec::window(stream, increment)
+}
+
+/// A `PING` on stream 0, carrying `payload` — the frame whose answer must never
+/// wait on a handshake (§7.1).
+pub fn ping(payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::new();
+    wtp::frame::put_frame(&mut frame, wtp::frame::PING, 0, 0, payload);
+    frame
+}
+
+/// A peer's `RESET` for one stream, with a code and a reason on the wire.
+pub fn reset(stream: u32, code: u16) -> Vec<u8> {
+    codec::reset(stream, code, "client reset")
 }
 
 /// §7.2: the client's half of the reattach handshake.

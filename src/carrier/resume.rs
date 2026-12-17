@@ -41,6 +41,8 @@ impl Conn {
         }
         self.resume_seen = true;
         let entries = resume::decode(payload).map_err(Fatal::from)?;
+        // §7.1: what the rest of this same message is judged against.
+        self.resume_named = Some(entries.iter().map(|entry| entry.stream).collect());
         let session = self.session.clone().expect("attached");
         let limits = OpenStream {
             max_streams: self.limits.max_streams as usize,
@@ -52,7 +54,7 @@ impl Conn {
         // fenced before a byte is retransmitted, so two carriers can never write
         // one stream. The fenced carrier closes without `GOAWAY` and answers when
         // it has, and only then does anything move.
-        let named: Vec<u32> = entries.iter().map(|entry| entry.stream).collect();
+        let named = self.resume_named.clone().unwrap_or_default();
         for wait in session.fence(self.id, &named) {
             let _ = tokio::time::timeout(FENCE, wait).await;
         }
