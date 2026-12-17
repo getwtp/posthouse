@@ -103,6 +103,11 @@ pub struct Conn {
     stream_resume: bool,
     /// §7.4: `RESUME` is once per carrier, and nothing else may arrive first.
     resume_seen: bool,
+    /// §7.1: the streams the `RESUME` in the message being dispatched names. A
+    /// frame that arrived in that same message was on the wire before `RESUMED`
+    /// was written, whatever order the relay got to it in; the message loop
+    /// clears this once the whole message has been dispatched.
+    resume_named: Option<Vec<u32>>,
     /// The per-stream offsets and replay buffers this carrier serves.
     ledgers: Ledgers,
     /// Frames this carrier has put on the wire, in either direction. §12 makes
@@ -163,6 +168,7 @@ impl Conn {
             fenced: None,
             stream_resume: false,
             resume_seen: false,
+            resume_named: None,
             ledgers: Ledgers::default(),
             written: 0,
         }
@@ -282,6 +288,10 @@ impl Conn {
         for frame in frames {
             self.on_frame(frame).await?;
         }
+        // §7.1: the whole message reached the carrier before `RESUMED` was
+        // written, so its remedies are done with it. A later message was read
+        // after the answer went out and needs no window.
+        self.resume_named = None;
         Ok(())
     }
 

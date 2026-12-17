@@ -464,6 +464,15 @@ impl Session {
         self.inner.lock().expect("session").streams.len()
     }
 
+    /// §8.5: an id is consumed by `CONNECT` whether the stream opens or not, so
+    /// a refused one still moves the session's highest used id.
+    pub fn consume_id(&self, id: StreamId) {
+        let mut inner = self.inner.lock().expect("session");
+        if id > inner.last_stream_id {
+            inner.last_stream_id = id;
+        }
+    }
+
     /// §8.4: what the session is holding for the grace window, and what it costs —
     /// the records of streams that are gone and the live streams waiting for a
     /// resume, because both are the same budget from the relay's side.
