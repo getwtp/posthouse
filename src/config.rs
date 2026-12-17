@@ -16,6 +16,17 @@ pub const CARRIER_QUEUE: usize = 128;
 /// the allocator for a new block per frame.
 pub const FRAME_POOL: usize = 64;
 
+/// Bytes one session may retain for a resumption, across every stream it
+/// serves: the memory bound that resumption costs, and the one number a peer's
+/// `WINDOW` cannot push through (posthouse#28).
+///
+/// The documented 96 MiB is the figure the README's worst case derives from
+/// 256 streams × (a 256 KiB receive window + a 64 KiB read + a 64 KiB frame in
+/// hand), and it is enforced on the bytes a session actually holds, not on the
+/// credit that asks for them: a `WINDOW` may legitimately raise one stream's
+/// window to 2^31−1, and a cap a single grant can push through is not a cap.
+pub const SESSION_RETAINED_CAP: usize = 96 * 1024 * 1024;
+
 /// Bytes one carrier may write into the WebSocket ahead of the socket's own
 /// drain. This is the bound that keeps a bulk stream from owning the pipe: with
 /// it, a small response waits for this many bytes rather than for every byte
@@ -66,6 +77,11 @@ pub struct Config {
     /// Bytes one session may keep for those streams. Clamped to what the
     /// windows could ever put there; see [`Config::retained_byte_cap`].
     pub retained_bytes: usize,
+    /// Bytes one session may retain for a resumption across every stream it
+    /// serves, live or waiting for a resume ([`SESSION_RETAINED_CAP`]). At the
+    /// cap the stream holding the most bytes is ended with
+    /// `RESET`/`INTERNAL` and its bytes are freed (draft 02 §7.4, §8.4).
+    pub session_retained_cap: usize,
     /// Live sessions the relay will hold. Bounds the token table.
     pub max_sessions: usize,
     /// Bytes one carrier writes ahead of the socket's drain (draft 02 §9).
@@ -131,6 +147,7 @@ impl Default for Config {
             // one direction (§9.3), which is the natural size for what a session
             // keeps for a reattach.
             retained_bytes: 1 << 23,
+            session_retained_cap: SESSION_RETAINED_CAP,
             max_sessions: 4096,
             burst_bytes: BURST_BYTES,
             priority: true,

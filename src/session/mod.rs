@@ -21,7 +21,7 @@ use crate::negotiate::{advertised_carriers, session_caps_key};
 use crate::pool::Reusable;
 use crate::rate::Bucket;
 use crate::replay::Ledger;
-use crate::retain::{Retained, Retention};
+use crate::retain::{Budget, Retained, Retention};
 use crate::route::Route;
 use crate::sched::Gate;
 use crate::window::Window;
@@ -227,6 +227,11 @@ pub struct Session {
     pub ip: IpAddr,
     pub cfg: Arc<Config>,
     inner: Mutex<Inner>,
+    /// The bytes every stream of this session may hold for a resume, all of them
+    /// together ([`crate::config::SESSION_RETAINED_CAP`]). Shared with every
+    /// ledger the session creates, so the reservation happens where the bytes
+    /// are held and not where a grant arrives.
+    budget: Arc<Budget>,
 }
 
 /// Limits and starting windows for one `CONNECT`, all from this carrier's `HELLO`
@@ -250,6 +255,25 @@ pub enum OpenFailure {
     Refused(u16, &'static str),
 }
 
+/// What [`Session::evict_for_retention`] did when a stream's bytes would take the
+/// session past its retention cap.
+pub enum Eviction {
+    /// This stream was ended and its bytes freed; the caller retries its own.
+    Stream(StreamId, StreamSlot),
+    /// The requesting stream is the one holding the most: it is the one that
+    /// loses, and it ends itself.
+    Requesting,
+    /// The session holds no bytes it can give back. The caller still ends its
+    /// stream rather than growing past the cap.
+    Nothing,
+}
+
+/// The reason a stream evicted for retention travels with. It names the cap, so
+/// a log or a client sees a relay limit rather than a protocol guess.
+pub fn retention_reason(cap: usize) -> String {
+    format!("session retention cap ({cap} bytes)")
+}
+
 /// The stream a frame names, from the point of view of the carrier that carried
 /// it.
 pub enum Lookup {
@@ -262,10 +286,12 @@ impl Session {
     fn new(id: u64, ip: IpAddr, version: u16, cfg: Arc<Config>) -> Self {
         let udp_ingress = Bucket::new(cfg.udp_session_rate, cfg.udp_session_burst);
         let retained = Retention::new(cfg.retained_streams, cfg.retained_byte_cap());
+        let budget = Budget::new(cfg.session_retained_cap);
         Self {
             id,
             ip,
             cfg,
+            budget,
             inner: Mutex::new(Inner {
                 token: None,
                 caps_key: None,
@@ -423,7 +449,7 @@ impl Session {
                 self.cfg.udp_in_burst,
             ))),
             route,
-            ledger: Arc::new(Mutex::new(Ledger::new())),
+            ledger: Arc::new(Mutex::new(Ledger::new(self.budget.clone()))),
             meta: Arc::new(Mutex::new(meta)),
         };
         if let Some(c) = inner.carriers.get(&carrier) {
@@ -452,15 +478,69 @@ impl Session {
         }
     }
 
-    /// Drops a stream and gives its carrier back the slot it occupied.
+    /// Drops a stream and gives its carrier back the slot it occupied. What it
+    /// held for a retransmission goes with it: a stream that has ended is never
+    /// asked to replay, so its bytes are the session's budget back, not memory
+    /// held for an answer that cannot come.
     pub fn end_stream(&self, id: StreamId) {
         let mut inner = self.inner.lock().expect("session");
         if let Some(slot) = inner.streams.remove(&id) {
             if let Some(carrier) = inner.carriers.get(&slot.carrier) {
                 carrier.streams.fetch_sub(1, Ordering::Relaxed);
             }
+            slot.ledger.lock().expect("ledger").clear();
             slot.route.close();
         }
+    }
+
+    /// The bytes this session is holding for a resume right now, live streams
+    /// and streams waiting for a carrier together — what
+    /// [`crate::config::SESSION_RETAINED_CAP`] bounds.
+    pub fn retained_live_bytes(&self) -> usize {
+        self.budget.used()
+    }
+
+    /// §7.4, §8.4: the session is at its retention cap and the caller has bytes it
+    /// cannot hold. The stream holding the most bytes loses: it is ended and its
+    /// bytes are freed, and the caller retries.
+    ///
+    /// This is the remedy rather than a refusal of the grant, because the grant
+    /// is conforming: a peer may ask for up to 2^31−1 of credit, and what that
+    /// costs is what the relay may have to retain. What the relay will not do is
+    /// retain past its documented cap, and the stream that pays is the one whose
+    /// bytes are the reason the cap was reached — the one a resume would cost the
+    /// most to keep.
+    ///
+    /// The stream is told in the protocol's terms: `RESET`/`INTERNAL` with the
+    /// cap's name in the reason, on its own carrier. A stream with no carrier is
+    /// absent from the next `RESUMED` instead, which is the same answer (§7.4).
+    pub fn evict_for_retention(&self, requesting: StreamId) -> Eviction {
+        let mut inner = self.inner.lock().expect("session");
+        let mut largest: Option<(StreamId, usize)> = None;
+        for (id, slot) in inner.streams.iter() {
+            let buffered = slot.ledger.lock().expect("ledger").buffered();
+            if buffered > 0 && largest.is_none_or(|(_, most)| buffered > most) {
+                largest = Some((*id, buffered));
+            }
+        }
+        let Some((victim, _)) = largest else {
+            return Eviction::Nothing;
+        };
+        if victim == requesting {
+            return Eviction::Requesting;
+        }
+        let Some(slot) = inner.streams.remove(&victim) else {
+            return Eviction::Nothing;
+        };
+        if let Some(carrier) = inner.carriers.get(&slot.carrier) {
+            carrier.streams.fetch_sub(1, Ordering::Relaxed);
+        }
+        slot.ledger.lock().expect("ledger").clear();
+        // The stream's task stops reading its origin; the reset itself rides the
+        // route, so the carrier writes it in order behind whatever it already
+        // queued for this stream.
+        let _ = slot.ctl.send(StreamCtl::Reset);
+        Eviction::Stream(victim, slot)
     }
 
     pub fn stream_count(&self) -> usize {
