@@ -1,48 +1,87 @@
 # Changelog
 
-## Unreleased
+## 0.1.4 — a session's retained bytes are capped, and a resume cannot double them
+
+**96 MiB of retained bytes per session, enforced when a resume happens and not
+only when a grant arrives.** That is what this release is for. Before it, the
+only number between a peer's `WINDOW` and this relay's memory was the protocol's
+2^31−1 ceiling — which is conformance, not a memory bound — and retention
+followed what the origin delivered one for one: 400 MiB delivered measured
++391.8 MiB of RSS. A `WINDOW` is legal at any size up to that ceiling, so the
+refusal belongs on what the relay retains, not on what the peer grants.
 
 ### Fixed
 
 - **A session's retained bytes are capped at 96 MiB, and the stream holding the
-  most is ended when the next chunk has no room** ([posthouse#28](https://github.com/getwtp/posthouse/issues/28)).
-  A client may legitimately grant up to 2^31−1 on a stream window, and the replay
-  buffer holds every byte the origin delivers until the client confirms it. That
-  is what resumption costs, and it is not a number an operator can size a box
-  against: 400 MiB delivered measured +391.8 MiB of RSS. The relay now reserves
-  every byte it holds for a retransmission against one per-session budget —
-  `Config::session_retained_cap`, 96 MiB, the figure the README's worst case was
-  already derived from — and gives it back when the client confirms the bytes or
-  the stream goes away. At the cap the stream holding the most bytes is ended with
-  `RESET`/`INTERNAL`, the cap's number in the reason, and its bytes are freed; the
-  session and every other stream keep serving. Eviction is the remedy rather than
-  refusing the grant because the grant is conforming: the protocol ceiling on a
-  window stays 2^31−1, and a cap a single grant can push through would not be a
-  cap.
+  most is ended when the next chunk has no room** ([#32](https://github.com/getwtp/posthouse/pull/32),
+  [posthouse#28](https://github.com/getwtp/posthouse/issues/28)). Every byte held
+  for a retransmission is reserved against one per-session budget before it joins
+  a replay buffer and released when the client's `WINDOW` confirms it or the
+  stream goes away (`Config::session_retained_cap`, `SESSION_RETAINED_CAP`; the
+  figure the README's worst case already derived from 256 streams × (256 KiB +
+  64 KiB + 64 KiB)). At the cap the stream holding the most bytes is ended with
+  `RESET`/`INTERNAL`, the reason names the cap (`session retention cap
+  (100663296 bytes)`), its bytes are freed, and the session and its other streams
+  keep serving. The remedy is eviction rather than refusing the grant because the
+  grant is legal: the 2^31−1 ceiling stays exactly where the draft puts it, and
+  the stream a resume would cost the most to keep is the one that goes. The code
+  is `INTERNAL` and not `FLOW_CONTROL_ERROR` for the same reason `RESUME`'s
+  released replay buffer is: this is a relay limit, not the peer's fault, and a
+  client author reading it must not see a protocol violation where there is a
+  capacity.
   - `tests/retention_cap.rs` is the boundary at one end, under a counting
-    allocator: a 1 GiB grant on both windows, 160 MiB offered, no confirmation —
-    the stream is ended at the cap (100,139,008 bytes delivered) and the
-    process's live allocation peaks at 101,298,938 bytes against a
-    100,663,296-byte cap, then the session echoes on a second stream.
-    `tests/retention_evict.rs` is the remedy measured: a stream holding 94 MiB and
-    a second stream that crosses the cap, the first is evicted and told so, the
-    second arrives byte-identical, and live allocation falls by 90 MiB.
-    `tests/retention_grant.rs` is the positive control, which passed before the
-    change as well: a 384 KiB grant still carries 1.5 MiB byte-identically.
+    allocator: a 1 GiB grant on the stream *and* session windows, 160 MiB offered,
+    no confirmation — the stream is ended with `RESET`/`INTERNAL` naming the cap
+    after 100,139,008 bytes delivered, and the process's **live allocation peaks
+    at 101,298,938 bytes against a 100,663,296-byte cap**; the session then echoes
+    on a second stream. On the pre-fix tree the same test delivered 160 MiB and
+    was never ended.
+  - `tests/retention_evict.rs` measures the remedy: a stream holding 94 MiB and a
+    second that crosses the cap — the first is evicted and told why, the
+    survivor's 4 MiB arrives byte-identical, and **live allocation falls
+    107,936,263 → 17,652,543 bytes**. On the pre-fix tree there was no `RESET` and
+    the survivor never completed.
+  - `tests/retention_grant.rs` is a **control, not a test**: a 384 KiB grant
+    carrying 1.5 MiB byte-identically, and it passes on the unmodified tree too.
+    That is what keeps the boundary test from being satisfied by a relay that
+    stopped serving.
+- **A retransmission is a view of the buffer, not a second copy**
+  ([#32](https://github.com/getwtp/posthouse/pull/32)). `Ledger::replay_from`
+  packed a resume's replay into fresh blocks, so a session at its cap held a
+  second copy of up to 96 MiB for as long as the client did not read: the budget
+  bounded the buffer while the process held two of them. This is a defect and not
+  a tidy-up — `cargo test` was green for the copying version, because the resume
+  test asserted the bytes were right (the copy kept them right) and the only
+  symptom was memory, which that test never measured. The scheduler now gets
+  slices of the buffer's own blocks,
+  `a_retransmission_shares_the_buffer_rather_than_copying_it` holds that by
+  pointer, and asserts the budget is not charged twice.
 
 ### Documentation
 
-- **The 256 KiB row was wrong, and the number it was read as is now enforced.**
-  "At most one stream window (256 KiB)" was published as a bound on what a peer
-  could make the relay retain. It never was one: the row held only for a client
-  that grants credit as it consumes, and a client may legitimately grant 2^31−1
-  and be given it. The row no longer claims to be a retention bound, and the
-  session window row no longer claims that the sum of all replay buffers is
-  inside one carrier's window — bytes are held whether or not a carrier can send
-  them. What replaces the claim is the enforced per-session number: 96 MiB, in its
-  own row, with the remedy named in it. The worst-case paragraph now says which
-  figure is a conformance ceiling and which one bounds memory. This is a
-  correction of the table, not a larger number in place of a smaller one.
+- **The memory table's two wrong rows are corrected, not renumbered.** "At most
+  one stream window (256 KiB)" was published as a bound on what a peer could make
+  the relay retain; it never was one, because the row held only for a client that
+  grants credit as it consumes and a client may legitimately grant 2^31−1. The
+  session-window row's claim that "the sum of their replay buffers cannot exceed
+  it" was also false: bytes are retained whether or not a carrier can send them,
+  and every carrier has its own window. Both rows now say what the code does, a
+  new row states the enforced 96 MiB with the remedy in it, and the worst-case
+  paragraph says which figure is a conformance ceiling and which one bounds
+  memory. No number in that table was renumbered to hide a bound that had never
+  existed.
+
+What this release does **not** contain:
+
+- **No wire change.** No frame, field, capability or vector moves;
+  `tests/vectors.json` is untouched. The frames this release decides about more
+  carefully are frames a conforming peer never sends.
+- **No new dependency, and no pin move.** `wtp` stays at v1.10.1.
+- The Node reference relay in getwtp/wayfarer still grants whatever a `WINDOW`
+  names and has no retention cap; it is being brought to the same shape in its
+  own change, in its own repository.
+- The interop matrix and the browser-over-WebTransport gate, which run in the
+  contract repository against this tag.
 
 ## 0.1.3 — a frame cannot end the relay, and the ceiling is every window's
 
