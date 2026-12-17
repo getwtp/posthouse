@@ -45,6 +45,14 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       - run: cargo build --release
+      # The generator is its own crate, so the relay's gates do not cover it —
+      # and it is where the WebTransport carrier's reassembly lives on the
+      # client side (posthouse#5).
+      - name: The load generator's own tests
+        run: |
+          cargo fmt --check --manifest-path bench/profile/Cargo.toml
+          cargo clippy --manifest-path bench/profile/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path bench/profile/Cargo.toml
       - name: Rust↔Node interop, both directions
         run: node test/interop.mjs
       - name: UDP associations and datagrams — echo, loss, oversize, flood caps
