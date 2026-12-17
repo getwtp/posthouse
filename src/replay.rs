@@ -27,7 +27,6 @@ use std::sync::Arc;
 
 use tokio_tungstenite::tungstenite::Bytes;
 
-use crate::config::CHUNK;
 use crate::retain::Budget;
 
 /// §7.2's entry flags.
@@ -184,45 +183,36 @@ impl Ledger {
         self.clear();
     }
 
-    /// What a resume may still need: everything at or above `offset`, in
-    /// `CHUNK`-sized pieces. `None` when the bytes are gone — either the client
-    /// claims more than this side ever sent, or less than it has already given up
-    /// on (§7.4).
+    /// What a resume may still need: everything at or above `offset`. `None` when
+    /// the bytes are gone — either the client claims more than this side ever
+    /// sent, or less than it has already given up on (§7.4).
     ///
-    /// This is the one place a retransmission copies: the bytes are packed into
-    /// fresh blocks rather than borrowed from the buffer, so the frames the
-    /// scheduler queues never pin a block the buffer wants to trim.
+    /// The pieces are slices of the buffer's own blocks, not copies of them. A
+    /// retransmission is at most what the session is already charged for, so
+    /// copying it would let one resume hold twice the session's retention cap for
+    /// as long as the client does not read — the cap would bound the buffer and
+    /// not the process. Slicing keeps it to the one copy the budget counts; a
+    /// queued frame pins a block the buffer has already given up, which costs
+    /// nothing and frees itself when the frame is written.
     pub fn replay_from(&self, offset: u32) -> Option<Vec<Bytes>> {
         if offset > self.sent || offset < self.consumed {
             return None;
         }
         let mut skip = (offset - self.consumed) as usize;
         let mut out: Vec<Bytes> = Vec::new();
-        let mut current: Vec<u8> = Vec::with_capacity(CHUNK);
         for chunk in &self.buffer {
             if skip >= chunk.len() {
                 skip -= chunk.len();
                 continue;
             }
-            let mut rest = if skip == 0 {
+            let piece = if skip == 0 {
                 chunk.clone()
             } else {
                 let sliced = chunk.slice(skip..);
                 skip = 0;
                 sliced
             };
-            while !rest.is_empty() {
-                let take = (CHUNK - current.len()).min(rest.len());
-                current.extend_from_slice(&rest[..take]);
-                rest = rest.slice(take..);
-                if current.len() == CHUNK {
-                    out.push(Bytes::from(std::mem::take(&mut current)));
-                    current = Vec::with_capacity(CHUNK);
-                }
-            }
-        }
-        if !current.is_empty() {
-            out.push(Bytes::from(current));
+            out.push(piece);
         }
         Some(out)
     }
@@ -314,6 +304,38 @@ mod tests {
         // relay limit, not the peer's fault.
         assert!(ledger.replay_from(0).is_none());
         assert!(ledger.replay_from(4).is_some());
+    }
+
+    /// §7.4's retransmission is a view of bytes the session already holds, not a
+    /// second copy of them: the pieces handed to the scheduler are the buffer's
+    /// own blocks, so a resume cannot make the process hold twice its retention
+    /// cap while a client refuses to read.
+    #[test]
+    fn a_retransmission_shares_the_buffer_rather_than_copying_it() {
+        let budget = Budget::new(1024);
+        let mut ledger = Ledger::new(budget.clone());
+        let held = bytes(32, b's');
+        let start = held.as_ptr();
+        ledger.read_from_origin(held.clone()).expect("room");
+        ledger.written(32);
+
+        let whole = ledger.replay_from(0).expect("held");
+        assert_eq!(whole.len(), 1);
+        assert_eq!(
+            whole[0].as_ptr(),
+            start,
+            "the frame that goes out is the buffer's own block"
+        );
+        // A replay from the middle is a slice of the same block, not a new one.
+        let half = ledger.replay_from(16).expect("held");
+        assert_eq!(half.len(), 1);
+        assert_eq!(half[0].as_ptr(), unsafe { start.add(16) });
+        assert_eq!(half[0].len(), 16);
+        assert_eq!(
+            budget.used(),
+            32,
+            "sharing does not charge the budget twice"
+        );
     }
 
     #[test]
