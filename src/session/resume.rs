@@ -185,6 +185,13 @@ impl Session {
     /// hands back what it took out. The table is what the budget is about, so the
     /// entries leave it here, under the lock: a stream task woken by the reset
     /// below must not be able to end the same stream twice.
+    ///
+    /// §8.4's budget is one budget over everything the session keeps for a
+    /// resume: the live streams waiting for a carrier *and* the records of the
+    /// streams that are already gone. Bounding each table separately would make
+    /// the documented maximum twice what the relay may hold, and a record the
+    /// eviction itself created would push the count back over it. Ids are
+    /// monotonic (§8.5), so the oldest entry is the lowest id in either table.
     fn trim_to(
         &self,
         inner: &mut Inner,
@@ -198,13 +205,33 @@ impl Session {
             .map(|(id, slot)| (*id, slot.ledger.lock().expect("ledger").buffered()))
             .collect();
         unbound.sort_unstable();
-        let mut held = unbound.len();
-        let mut held_bytes: usize = unbound.iter().map(|(_, bytes)| *bytes).sum();
+        let records: Vec<StreamId> = inner.retained.ids();
+        let mut held = unbound.len() + records.len();
+        let mut held_bytes: usize =
+            inner.retained.bytes() + unbound.iter().map(|(_, size)| *size).sum::<usize>();
         let mut evicted = Vec::new();
-        for (id, size) in unbound {
-            if held <= count && held_bytes <= bytes {
-                break;
+        let mut next_unbound = 0usize;
+        let mut next_record = 0usize;
+        while held > count || held_bytes > bytes {
+            let oldest_stream = unbound.get(next_unbound).map(|(id, _)| *id);
+            let oldest_record = records.get(next_record).copied();
+            let take_record = match (oldest_stream, oldest_record) {
+                (Some(stream), Some(record)) => record < stream,
+                (None, Some(_)) => true,
+                (Some(_), None) => false,
+                (None, None) => break,
+            };
+            if take_record {
+                let id = records[next_record];
+                next_record += 1;
+                if let Some(entry) = inner.retained.take(id) {
+                    held -= 1;
+                    held_bytes = held_bytes.saturating_sub(entry.buffered);
+                }
+                continue;
             }
+            let (id, size) = unbound[next_unbound];
+            next_unbound += 1;
             let Some(slot) = inner.streams.remove(&id) else {
                 continue;
             };

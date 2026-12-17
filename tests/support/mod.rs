@@ -119,10 +119,26 @@ impl Carrier {
     }
 
     /// §4.1: sends this carrier's `HELLO` and answers with the relay's, whose
-    /// `session` field is the token the next carrier attaches with.
+    /// `session` field is the token the next carrier attaches with. The windows
+    /// are this carrier's opinion of what it will accept, which is what a
+    /// resumed stream starts with (§7.4).
     pub async fn hello(&mut self, token: &[u8], caps: &[Cap]) -> Hello {
+        self.hello_with(token, caps, 262_144, 8_388_608).await
+    }
+
+    /// The same `HELLO` with this carrier's own windows, so a test can give a
+    /// recovery carrier a stream window the lost one never had (§7.4, §9.4).
+    pub async fn hello_with(
+        &mut self,
+        token: &[u8],
+        caps: &[Cap],
+        stream_window: u32,
+        session_window: u32,
+    ) -> Hello {
         let mut offer = Hello::v2(caps.to_vec());
         offer.session = token.to_vec();
+        offer.init_stream_window = stream_window;
+        offer.init_session_window = session_window;
         let encoding = if token.is_empty() {
             Encoding::V1
         } else {
@@ -188,6 +204,21 @@ impl Carrier {
             // is — arrives either as a close or as a reset. Both mean "gone".
             None | Some(Ok(Message::Close(_))) | Some(Err(_)) => Vec::new(),
             Some(Ok(other)) => panic!("unexpected carrier message: {other:?}"),
+        }
+    }
+
+    /// Everything the relay writes until it goes quiet for `quiet`. Silence is
+    /// the assertion in the tests that pin a bound — the relay stops, it does
+    /// not close — so this returns what it saw rather than panicking on a wait.
+    pub async fn read_quiet(&mut self, quiet: Duration) -> Vec<Frame> {
+        let mut seen = Vec::new();
+        loop {
+            match tokio::time::timeout(quiet, self.ws.next()).await {
+                Err(_) => return seen,
+                Ok(Some(Ok(Message::Binary(bytes)))) => seen.extend(decode(&bytes)),
+                Ok(None) | Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) => return seen,
+                Ok(Some(Ok(other))) => panic!("unexpected carrier message: {other:?}"),
+            }
         }
     }
 
