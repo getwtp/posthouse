@@ -103,6 +103,14 @@ impl Conn {
         }
     }
 
+    /// Holds the per-stream stream back behind its `CONNECT` on a carrier that
+    /// has one (posthouse#13's ordering); a WebSocket carrier has none.
+    pub fn delay_streams(&mut self, delay: Duration) {
+        if let Conn::Wt(wt) = self {
+            wt.delay_streams(delay);
+        }
+    }
+
     pub async fn open(&mut self, host: &str, port: u16) -> Result<StreamId, String> {
         self.client()
             .open(host, port, ConnectOpts::default())
