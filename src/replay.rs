@@ -53,6 +53,11 @@ pub struct Ledger {
     /// carrier that dies first takes its queue with it (§7.4).
     origin_end: bool,
     reset: Option<u16>,
+    /// Bytes this ledger has reserved from the budget and not yet given back:
+    /// what is buffered here, plus chunks the origin has read that no carrier has
+    /// taken yet. A stream that ends owing the budget for a chunk still in its
+    /// forwarding task's hand must give that back too.
+    reserved: usize,
     /// What this buffer's bytes are reserved against: the session's retention
     /// budget. Shared by every ledger of one session.
     budget: Arc<Budget>,
@@ -69,6 +74,7 @@ impl Ledger {
             fin_sent: false,
             origin_end: false,
             reset: None,
+            reserved: 0,
             budget,
         }
     }
@@ -94,6 +100,19 @@ impl Ledger {
         self.consumed
     }
 
+    /// §7.4: the bytes this side has handed to a carrier that the peer has not
+    /// released with `WINDOW` — retained bytes, and in flight. This is the number
+    /// a resume is bounded by, and the one the window it resumes into is charged
+    /// for: a carrier dying does not acknowledge anything, so nothing here
+    /// shrinks when one does.
+    ///
+    /// `consumed` is only moved by a `WINDOW`, and `sent` never runs past `read`,
+    /// so the count is the buffer minus whatever the origin has read and no
+    /// carrier has taken.
+    pub fn in_flight(&self) -> u32 {
+        self.sent.saturating_sub(self.consumed)
+    }
+
     pub fn reset_code(&self) -> Option<u16> {
         self.reset
     }
@@ -103,18 +122,41 @@ impl Ledger {
         self.recv = self.recv.saturating_add(len);
     }
 
-    /// Bytes the origin socket handed over: held until the client's credit says
-    /// it has them. `Err` returns the bytes unheld when the session has no
-    /// retention left for them — the caller makes room by ending the stream that
-    /// holds the most (or this one, when it is that stream).
+    /// Reserves session retention for bytes the origin has just read, before any
+    /// carrier can take them. `false` when the session has no room for them — the
+    /// caller makes room by ending the stream that holds the most (or this one,
+    /// when it is that stream). The bytes are in the caller's hand until a
+    /// carrier replaces them with a queue entry.
+    pub fn reserve(&mut self, len: usize) -> bool {
+        if !self.budget.reserve(len) {
+            return false;
+        }
+        self.reserved += len;
+        true
+    }
+
+    /// A carrier took these bytes: they go into the buffer, which is what a
+    /// resume can be told about, from the same step that queues them on the
+    /// carrier. Recording them any later leaves a chunk a carrier has written that
+    /// the buffer cannot answer for; recording them before the handover leaves a
+    /// chunk in the buffer that is also still in the forwarding task's hand, and
+    /// a resume would deliver it twice.
+    pub fn hold(&mut self, bytes: Bytes) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.buffer.push_back(bytes);
+    }
+
+    /// The same two steps in one, for callers that hold the bytes anyway.
     pub fn read_from_origin(&mut self, bytes: Bytes) -> Result<(), Bytes> {
         if bytes.is_empty() {
             return Ok(());
         }
-        if !self.budget.reserve(bytes.len()) {
+        if !self.reserve(bytes.len()) {
             return Err(bytes);
         }
-        self.buffer.push_back(bytes);
+        self.hold(bytes);
         Ok(())
     }
 
@@ -122,14 +164,26 @@ impl Ledger {
     /// back: a stream that has ended, been reset or been evicted will never be
     /// asked to replay, so keeping its bytes is memory held for no answer.
     pub fn clear(&mut self) {
-        self.budget.release(self.buffered());
+        self.budget.release(self.reserved);
+        self.reserved = 0;
         self.buffer.clear();
     }
 
-    /// One frame written to a carrier. A retransmission does not move the mark
-    /// backwards or forwards: it is bytes this side already sent.
+    /// One frame of new bytes written to a carrier: the sent mark moves by its
+    /// length. The bytes were in the buffer before the frame could be written
+    /// (the carrier holds them as it queues them), so the mark never runs past
+    /// what a resume can be told about.
     pub fn written(&mut self, len: u32) {
         self.sent = self.sent.saturating_add(len).min(self.read());
+    }
+
+    /// One retransmission written to a carrier. Its bytes are already in the
+    /// buffer, and the ones above the mark are bytes no carrier had carried yet:
+    /// the mark ends where this piece ends. A retransmission below the mark moves
+    /// nothing, which is what keeps a replay from claiming to have sent bytes it
+    /// did not.
+    pub fn resent_to(&mut self, end: u32) {
+        self.sent = self.sent.max(end).min(self.read());
     }
 
     /// §7.4: the client consumed these bytes, so they never go out again. Returns
@@ -151,6 +205,7 @@ impl Ledger {
             }
         }
         self.consumed = self.consumed.saturating_add(len);
+        self.reserved = self.reserved.saturating_sub(len as usize);
         self.budget.release(len as usize);
         len
     }
@@ -183,9 +238,19 @@ impl Ledger {
         self.clear();
     }
 
-    /// What a resume may still need: everything at or above `offset`. `None` when
-    /// the bytes are gone — either the client claims more than this side ever
-    /// sent, or less than it has already given up on (§7.4).
+    /// What a resume may still need: everything from `offset` to the end of the
+    /// buffer. `None` when the bytes are gone — either the client claims more
+    /// than this side ever sent, or less than it has already given up on
+    /// (§7.4).
+    ///
+    /// The answer runs to `read`, not to `sent`, because the scheduler that held
+    /// the difference died with the carrier: bytes a carrier accepted and had not
+    /// written yet are only in the buffer by the time a resume asks, and a replay
+    /// that stopped at the sent mark would drop them. The chunk the forwarding
+    /// task still holds is *not* in the buffer — it is held before a carrier
+    /// takes it — so it is delivered by that task and by nothing here. Each
+    /// piece carries the offset it ends at, which is what moves the sent mark for
+    /// the bytes beyond it.
     ///
     /// The pieces are slices of the buffer's own blocks, not copies of them. A
     /// retransmission is at most what the session is already charged for, so
@@ -194,25 +259,35 @@ impl Ledger {
     /// not the process. Slicing keeps it to the one copy the budget counts; a
     /// queued frame pins a block the buffer has already given up, which costs
     /// nothing and frees itself when the frame is written.
-    pub fn replay_from(&self, offset: u32) -> Option<Vec<Bytes>> {
+    pub fn replay_from(&self, offset: u32) -> Option<Vec<(Bytes, u32)>> {
         if offset > self.sent || offset < self.consumed {
             return None;
         }
         let mut skip = (offset - self.consumed) as usize;
-        let mut out: Vec<Bytes> = Vec::new();
+        let mut left = (self.read() - offset) as usize;
+        let mut at = offset;
+        let mut out: Vec<(Bytes, u32)> = Vec::new();
         for chunk in &self.buffer {
+            if left == 0 {
+                break;
+            }
             if skip >= chunk.len() {
                 skip -= chunk.len();
                 continue;
             }
-            let piece = if skip == 0 {
+            let mut piece = if skip == 0 {
                 chunk.clone()
             } else {
                 let sliced = chunk.slice(skip..);
                 skip = 0;
                 sliced
             };
-            out.push(piece);
+            if piece.len() > left {
+                piece = piece.slice(..left);
+            }
+            left -= piece.len();
+            at += piece.len() as u32;
+            out.push((piece, at));
         }
         Some(out)
     }
@@ -239,7 +314,7 @@ impl Ledger {
 
 impl Drop for Ledger {
     fn drop(&mut self) {
-        self.budget.release(self.buffered());
+        self.budget.release(self.reserved);
     }
 }
 
@@ -283,11 +358,21 @@ mod tests {
         ledger.written(6);
         assert_eq!(ledger.buffered(), 6);
         // Everything from 0 is everything held.
-        let all = ledger.replay_from(0).expect("held");
+        let all: Vec<Bytes> = ledger
+            .replay_from(0)
+            .expect("held")
+            .into_iter()
+            .map(|(piece, _)| piece)
+            .collect();
         assert_eq!(all.concat(), b"aaabbb".to_vec()[..]);
         // From the middle of a chunk: the offset is a byte offset, not a chunk
         // offset, so the first chunk is split rather than skipped.
-        let half = ledger.replay_from(4).expect("held");
+        let half: Vec<Bytes> = ledger
+            .replay_from(4)
+            .expect("held")
+            .into_iter()
+            .map(|(piece, _)| piece)
+            .collect();
         assert_eq!(half.concat(), b"bb".to_vec()[..]);
     }
 
@@ -322,15 +407,16 @@ mod tests {
         let whole = ledger.replay_from(0).expect("held");
         assert_eq!(whole.len(), 1);
         assert_eq!(
-            whole[0].as_ptr(),
+            whole[0].0.as_ptr(),
             start,
             "the frame that goes out is the buffer's own block"
         );
         // A replay from the middle is a slice of the same block, not a new one.
         let half = ledger.replay_from(16).expect("held");
         assert_eq!(half.len(), 1);
-        assert_eq!(half[0].as_ptr(), unsafe { start.add(16) });
-        assert_eq!(half[0].len(), 16);
+        assert_eq!(half[0].0.as_ptr(), unsafe { start.add(16) });
+        assert_eq!(half[0].0.len(), 16);
+        assert_eq!(half[0].1, 32, "the piece says where it ends");
         assert_eq!(
             budget.used(),
             32,
@@ -347,17 +433,49 @@ mod tests {
         assert!(ledger.replay_from(5).is_none());
     }
 
+    /// §7.4: a retransmission of bytes already counted moves the mark nowhere,
+    /// and one of bytes that were queued but never written moves it to where the
+    /// piece ends — no further, or a resume would be told about bytes no
+    /// carrier ever carried.
     #[test]
-    fn a_retransmission_does_not_move_the_sent_mark() {
+    fn a_retransmission_moves_the_sent_mark_to_no_more_than_its_own_end() {
         let mut ledger = Ledger::new(Budget::new(usize::MAX));
         ledger.read_from_origin(bytes(4, b'z')).expect("room");
+        // Two chunks were read; only the first reached a carrier.
+        ledger.read_from_origin(bytes(4, b'w')).expect("room");
         ledger.written(4);
         assert_eq!(ledger.sent(), 4);
-        // The client reports it got nothing; the bytes go out again, and the
-        // mark stays where it was because these are not new bytes.
-        assert_eq!(ledger.replay_from(0).expect("held").concat().len(), 4);
-        ledger.written(4);
-        assert_eq!(ledger.sent(), 4);
+
+        // The client reports it got nothing: everything held goes out again, and
+        // the eight bytes are now on a carrier, so the mark is eight.
+        let pieces = ledger.replay_from(0).expect("held");
+        let last = pieces.last().expect("pieces").1;
+        assert_eq!(last, 8);
+        ledger.resent_to(last);
+        assert_eq!(ledger.sent(), 8);
+
+        // A second replay of the same bytes, from an offset inside them, is a
+        // retransmission of bytes already counted and moves nothing.
+        let again = ledger.replay_from(4).expect("held");
+        ledger.resent_to(again.last().expect("pieces").1);
+        assert_eq!(ledger.sent(), 8);
+    }
+
+    /// §7.4: a chunk reserved for a carrier that never takes it is still paid
+    /// for — the forwarding task holds those bytes until a carrier replaces
+    /// them with a queue entry — and the budget is given back when the stream
+    /// ends either way.
+    #[test]
+    fn a_reservation_that_never_reaches_a_carrier_is_still_given_back() {
+        let budget = Budget::new(64);
+        let mut ledger = Ledger::new(budget.clone());
+        assert!(ledger.reserve(32));
+        assert_eq!(budget.used(), 32);
+        // The stream ends before a carrier takes the chunk: the reservation goes
+        // back even though the buffer never saw it.
+        ledger.clear();
+        assert_eq!(budget.used(), 0);
+        assert_eq!(ledger.buffered(), 0);
     }
 
     /// The session's budget is what the buffer is bounded by, and it is given back

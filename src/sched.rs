@@ -27,7 +27,17 @@ use crate::window::Window;
 /// One item for a stream's queue: bytes, or the end of the stream behind them.
 #[derive(Debug)]
 pub enum Item {
+    /// Bytes the origin has handed over now, which no carrier has carried yet.
     Data(Bytes),
+    /// Bytes a carrier already carried and this side still retains: a §7.4
+    /// retransmission. They are charged to the stream's window already — the
+    /// window it resumed into was opened with them subtracted — so serving them
+    /// spends the carrier's credit and the stream's fairness share, never the
+    /// stream window again. The second field is the offset just past this
+    /// piece's last byte, which is what tells the ledger how far the sent mark
+    /// has really moved: a retransmission of bytes no carrier had carried yet
+    /// moves it, one of bytes already counted does not.
+    Replay(Bytes, u32),
     Fin,
 }
 
@@ -53,7 +63,11 @@ struct Dest {
 /// What the carrier should write next.
 #[derive(Debug)]
 pub enum Emit {
+    /// New bytes: they advance the stream's sent mark and its window is charged.
     Data(u32, Bytes),
+    /// A retransmission, with the offset just past its last byte: the sent mark
+    /// ends there and nowhere further.
+    Replay(u32, Bytes, u32),
     Fin(u32),
 }
 
@@ -322,10 +336,14 @@ impl Scheduler {
         let Some(stream) = self.streams.get(&id) else {
             return false;
         };
-        if !matches!(stream.queue.front(), Some(Item::Data(_))) {
-            return false;
-        }
-        if stream.window.available() == 0 {
+        let replay = match stream.queue.front() {
+            Some(Item::Data(_)) => false,
+            // A retransmission is already charged to the stream's window, so an
+            // empty one is no reason to hold it back (§7.4).
+            Some(Item::Replay(..)) => true,
+            _ => return false,
+        };
+        if !replay && stream.window.available() == 0 {
             return false;
         }
         match stream.parent {
@@ -341,44 +359,64 @@ impl Scheduler {
     /// deficit, its own credit, the carrier's credit and the frame size.
     fn serve(&mut self, id: u32, carrier_window: &Window, max_frame: u32) -> Option<Emit> {
         let stream = self.streams.get_mut(&id)?;
-        let want = match stream.queue.front() {
-            Some(Item::Data(chunk)) => u32::try_from(chunk.len()).unwrap_or(u32::MAX),
+        let (want, replay) = match stream.queue.front() {
+            Some(Item::Data(chunk)) => (u32::try_from(chunk.len()).unwrap_or(u32::MAX), None),
+            Some(Item::Replay(chunk, end)) => {
+                (u32::try_from(chunk.len()).unwrap_or(u32::MAX), Some(*end))
+            }
             _ => return None,
         };
-        let allowed = want
+        let mut allowed = want
             .min(max_frame)
             .min(u32::try_from(stream.deficit.max(0)).unwrap_or(0))
-            .min(stream.window.available())
             .min(carrier_window.available());
+        if replay.is_none() {
+            allowed = allowed.min(stream.window.available());
+        }
         if allowed == 0 {
             return None;
         }
         // Both ledgers are charged the same number of bytes: whatever the smaller
-        // one could not cover goes back to the stream's window.
-        let asked = stream.window.try_take(allowed);
-        let taken = carrier_window.try_take(asked);
-        if taken < asked {
-            stream.window.grant(asked - taken);
-        }
+        // one could not cover goes back to the stream's window. A retransmission
+        // is charged to the carrier only — the stream's window paid for it when
+        // those bytes were first sent, and the resume kept them charged (§7.4).
+        let taken = if replay.is_some() {
+            carrier_window.try_take(allowed)
+        } else {
+            let asked = stream.window.try_take(allowed);
+            let taken = carrier_window.try_take(asked);
+            if taken < asked {
+                stream.window.grant(asked - taken);
+            }
+            taken
+        };
         if taken == 0 {
             return None;
         }
         stream.deficit -= i64::from(taken);
-        let Some(Item::Data(chunk)) = stream.queue.pop_front() else {
-            return None;
+        let (chunk, end) = match stream.queue.pop_front() {
+            Some(Item::Data(chunk)) => (chunk, None),
+            Some(Item::Replay(chunk, end)) => (chunk, Some(end)),
+            _ => return None,
         };
-        let piece = if taken as usize >= chunk.len() {
+        let (piece, end) = if taken as usize >= chunk.len() {
             // The whole item left the queue: one less thing the producer waits on.
             stream.gate.drained();
-            chunk
+            (chunk, end)
         } else {
             let piece = chunk.slice(..taken as usize);
-            stream
-                .queue
-                .push_front(Item::Data(chunk.slice(taken as usize..)));
-            piece
+            let rest = chunk.slice(taken as usize..);
+            let cut = (chunk.len() - taken as usize) as u32;
+            stream.queue.push_front(match end {
+                Some(end) => Item::Replay(rest, end),
+                None => Item::Data(rest),
+            });
+            (piece, end.map(|end| end - cut))
         };
-        Some(Emit::Data(id, piece))
+        Some(match end {
+            Some(end) => Emit::Replay(id, piece, end),
+            None => Emit::Data(id, piece),
+        })
     }
 
     /// One `Fin` whose bytes have all been written, in rotation order so a busy

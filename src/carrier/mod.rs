@@ -440,6 +440,13 @@ impl Conn {
     async fn on_carrier_msg(&mut self, message: CarrierMsg) -> bool {
         match message {
             CarrierMsg::Data { id, bytes } => {
+                // §7.4: the buffer holds what a carrier took, and this is the
+                // step that takes it — the same one that queues it, so no frame
+                // can be written that a resume could not be told about. A session
+                // without stream resumption keeps nothing.
+                if self.stream_resume {
+                    self.ledgers.with(id, |ledger| ledger.hold(bytes.clone()));
+                }
                 self.sched.push(id, Item::Data(bytes));
             }
             CarrierMsg::Fin { id } => {
@@ -520,23 +527,9 @@ impl Conn {
                     .next(&self.send_window, self.cfg.max_frame, &ready)
             };
             let Some(emit) = emit else { break };
-            match emit {
-                Emit::Data(id, bytes) => {
-                    let mut frame = self.frames.take();
-                    codec::data_into(&mut frame, id, &bytes, false);
-                    let len = bytes.len();
-                    if !self.link.write_data(id, Bytes::from_owner(frame)).await {
-                        return false;
-                    }
-                    self.written += 1;
-                    if let Some(session) = &self.session {
-                        session.add_bytes_out(len as u64);
-                    }
-                    // §7.2: what has actually gone out is what a resume may be
-                    // asked to repeat from.
-                    self.ledgers.with(id, |ledger| ledger.written(len as u32));
-                    fed += len;
-                }
+            let (id, bytes, sent) = match emit {
+                Emit::Data(id, bytes) => (id, bytes, None),
+                Emit::Replay(id, bytes, end) => (id, bytes, Some(end)),
                 Emit::Fin(id) => {
                     if !self.write_ctl(id, Bytes::from(codec::fin(id))).await {
                         return false;
@@ -546,8 +539,28 @@ impl Conn {
                     // releasing it here is what keeps the rotation bounded.
                     self.link.finish_stream(id);
                     self.sched.close(id);
+                    continue;
                 }
+            };
+            let mut frame = self.frames.take();
+            codec::data_into(&mut frame, id, &bytes, false);
+            let len = bytes.len();
+            if !self.link.write_data(id, Bytes::from_owner(frame)).await {
+                return false;
             }
+            self.written += 1;
+            if let Some(session) = &self.session {
+                session.add_bytes_out(len as u64);
+            }
+            // §7.2: what has actually gone out is what a resume may be asked to
+            // repeat from. New bytes move it by their length; a retransmission
+            // moves it to where its piece ends, which is no move at all for the
+            // bytes already counted.
+            self.ledgers.with(id, |ledger| match sent {
+                Some(end) => ledger.resent_to(end),
+                None => ledger.written(len as u32),
+            });
+            fed += len;
         }
         // Ends of stream are ordered behind their own bytes by the rotation, and
         // they are not part of the byte budget.

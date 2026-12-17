@@ -22,7 +22,8 @@ pub const UNBOUND: CarrierId = 0;
 
 /// What a `RESUME` entry gets when it names a stream.
 pub enum Rebind {
-    /// The stream is this carrier's now, with this carrier's windows.
+    /// The stream is this carrier's now, with what is left of this carrier's
+    /// window after the bytes it already retains.
     Ok(StreamSlot),
     /// The session does not hold it: it is absent from `RESUMED` and the client
     /// resets it locally (§7.4).
@@ -30,6 +31,11 @@ pub enum Rebind {
     /// The carrier is already at its negotiated stream limit. A resume cannot
     /// exceed it any more than a `CONNECT` can.
     Full,
+    /// The stream retains more unacknowledged bytes than the window it would
+    /// resume into (§7.4). Neither side may hold a second window's worth to make
+    /// room for it, so the stream ends here — a retention limit, `INTERNAL`, and
+    /// only that stream's.
+    OverRetained { retained: u32, window: u32 },
 }
 
 impl Session {
@@ -82,6 +88,14 @@ impl Session {
     /// §7.5, §9.4: a resumed stream moves to `carrier` and takes that carrier's
     /// windows. The stream keeps its id and its offsets; only where its bytes go
     /// changes.
+    ///
+    /// §7.4: what it retains is in flight, and is charged to the window it
+    /// resumes into exactly as new data is — so what it holds after this is its
+    /// *total* send window, never a fresh window on top of the credit the lost
+    /// one already spent. The retained bytes are the ledger's in-flight count,
+    /// and the headroom left for new bytes is that window minus them: a
+    /// retransmission is bytes already counted here, so it does not spend the
+    /// headroom again.
     pub fn rebind(&self, id: StreamId, carrier: CarrierId, limits: &OpenStream) -> Rebind {
         let mut inner = self.inner.lock().expect("session");
         let full = inner
@@ -97,8 +111,15 @@ impl Session {
             return Rebind::Full;
         }
         let slot = inner.streams.get_mut(&id).expect("checked");
+        let retained = slot.ledger.lock().expect("ledger").in_flight();
+        if retained > limits.send_window {
+            return Rebind::OverRetained {
+                retained,
+                window: limits.send_window,
+            };
+        }
         slot.carrier = carrier;
-        slot.send_window = Arc::new(Window::new(limits.send_window));
+        slot.send_window = Arc::new(Window::new(limits.send_window - retained));
         *slot.recv.lock().expect("ledger") = RecvLedger {
             remaining: limits.recv_window,
             consumed: 0,
