@@ -102,7 +102,22 @@ One origin process streaming a 64 KiB pattern; the relay's own `utime+stime` fro
 | WS, 8 sessions × 4 streams, 8 GiB | 1593 MiB/s | **1594** | **0.613** | 0.356 |
 | WS, same with one stalled stream per session | 1583 MiB/s | 1585 | 0.616 | 0.359 |
 | WT, 1 stream, 256 MiB | 554 MiB/s | **569** | **1.717** | 2.136 |
-| WT, 4 sessions × 1 stream, 256 MiB | 589 MiB/s | **595** | **1.640** | 2.136 |
+| WT, 4 sessions × 1 stream, 256 MiB † | 589 MiB/s | **595** | **1.640** | 2.136 |
+
+† Measured with the defective generator, superseded — see the note below.
+
+The two WT rows above were produced by a load generator whose `whole_frames`
+cleared its buffer on a read that ended inside a frame header and then stayed
+misaligned ([getwtp/posthouse#5](https://github.com/getwtp/posthouse/issues/5),
+fixed in [posthouse#8](https://github.com/getwtp/posthouse/pull/8)). The
+4 × 1 × 256 MiB shape was re-run on the fixed generator (`26077e8a`) on Oliver's
+Windows device: it completed in all four trials, 1 GiB in 7.41–8.88 s,
+133.6 MiB/s median (range 115.3–138.2), 6.88 µs/KiB of relay CPU (range
+6.51–7.38), 141.9 MiB per relay-CPU-s (range 132.4–150.0). Both the old column
+and these re-run numbers are **steady-state bulk** measurements — the transfer
+is its own load, not a probe — and the device numbers do not replace the CI
+host's 589 MiB/s; what the re-run establishes is that the shape completes, which
+this table could not have shown.
 
 **Syscalls (measured, `perf trace -s` attached to the relay).** WebSocket, one
 saturated 16 GiB run: `sendto` 80,238, `recvfrom` 139,972, `epoll_wait` 5,332,
@@ -200,9 +215,30 @@ relay's utilization over the window is reported with the result.
 - **A stalled stream does not degrade its neighbours.** Two stalled streams on
   each of 64 bulk streams moves p99 from 36.8 to 34.6 ms — inside noise and in the
   faster direction. Same result as `bench/coupling.mjs` at the byte level.
-- **No WebTransport tail under saturation.** The WT saturation generators hit the
-  stall below, so the probe ran at 0.50 utilization (3.2 ms p50 / 13.9 ms p99).
-  It is reported, not claimed as a saturated result.
+- **There is a WebTransport tail under saturation, and it was never measured
+  before.** The 3.2 ms p50 / 13.9 ms p99 this bullet first carried was measured
+  with half the relay's CPU busy; **unloaded**, the same probe on Oliver's device
+  measures 3.5 ms p50 / 4.9 ms p99 with 0 of 20 probes failing, so that run was
+  effectively the unloaded case. **Saturated** (two bulk processes, 8 sessions ×
+  1 stream each; relay at 0.94 of a core in a 10 s sample with no probe attached,
+  and the bulk still running at the end of all three probe windows), a fresh
+  WebTransport user — a new carrier, a `HELLO` and a 1 KiB response — costs
+  p50 0.11–0.27 s, p90 0.23–0.46 s, p99 0.25–0.58 s, and 0–6 of 20 probes never
+  completed inside the harness's own 120 s bound.
+
+  A denser configuration (8 sessions × 4 streams per bulk process, relay at 1.00
+  of a core in a 10 s sample) gives p50 3.7–8.0 ms and p99 0.31–0.86 s — but its
+  bulk load finished before those probe windows closed, so those numbers mix a
+  saturated early part with a post-load later part and are not quoted as
+  saturated results.
+
+  The caveat is therefore no longer "not available": the saturated p50 is a tenth
+  of a second rather than 3 ms, and the stuck probes do not recover. Started
+  deliberately under load and then left with no load for 180–240 s, **nine of
+  nine probes never completed**, while a fresh probe sent 5 s after the load
+  stopped completed normally. A request admitted during saturation is leaked, not
+  slowed. Filed as
+  [getwtp/posthouse#13](https://github.com/getwtp/posthouse/issues/13).
 
 ## 5. The load generator's own cost
 
@@ -244,28 +280,53 @@ relay's utilization over the window is reported with the result.
 
 ## Defects found while measuring (not fixed here)
 
-### 1. The WebTransport carrier stops moving a session after ~64–128 MiB
+### 1. The WebTransport "stall after 64–128 MiB" was the load generator, not the carrier
 
-Filed as [getwtp/posthouse#5](https://github.com/getwtp/posthouse/issues/5).
-Bracketed by the same harness (`wt-bracket.txt` in the bench artifact, CI host):
+Filed as [getwtp/posthouse#5](https://github.com/getwtp/posthouse/issues/5) and
+fixed in [posthouse#8](https://github.com/getwtp/posthouse/pull/8) (`26077e8a`).
+The generator's `whole_frames` cleared its buffer when a read ended inside a frame
+header and stayed misaligned; the carrier was parked on a window the client had
+stopped replenishing. Bracketed by the same harness (CI host) —
+**measured with the defective generator, superseded**:
 
-| shape | bytes per session | result |
+| shape | bytes per session | result, defective generator (steady-state bulk) |
 |---|---|---|
-| 1 session × 1 stream × 64 MiB | 64 MiB | **526 MiB/s, ok** |
-| 1 session × 4 streams × 16 MiB | 64 MiB | **551 MiB/s, ok** |
+| 1 session × 1 stream × 64 MiB | 64 MiB | 526 MiB/s, ok |
+| 1 session × 4 streams × 16 MiB | 64 MiB | 551 MiB/s, ok |
 | 1 session × 1 stream × 256 MiB | 256 MiB | ok, 554 MiB/s |
 | 1 session × 4 streams × 64 MiB | 256 MiB | **stalls**, killed at 90 s |
 | 4 sessions × 4 streams × 16 MiB | 256 MiB | **stalls**, killed at 90 s |
 | 4 sessions × 1 stream × 64 MiB under `perf record` | 64 MiB | **stalls** |
 
-On the device: 4 × 16 MiB (64 MiB) completes; 4 × 32 MiB stalls at 77,119,488
+Re-run on the fixed generator (`26077e8a`) on Oliver's Windows device, three
+trials each, every payload checked. Nothing stalls:
+
+| shape | result, fixed generator, device (steady-state bulk) |
+|---|---|
+| 1 session × 4 streams × 64 MiB | 268,435,456 B in 1.68–2.24 s, 125.1 MiB/s median |
+| 4 sessions × 4 streams × 16 MiB | 268,435,456 B in 2.49–4.05 s, 73.0 MiB/s median |
+| 4 sessions × 1 stream × 64 MiB | 268,435,456 B in 2.59–4.99 s, 86.3 MiB/s median |
+
+`perf record` is Linux-only, so the device trial measures the shape without the
+sampler and does not reproduce the read-shrinking it caused.
+
+~~On the device: 4 × 16 MiB (64 MiB) completes; 4 × 32 MiB stalls at 77,119,488
 bytes. Reproduced with the relay's own `posthouse-wt-client` (4 streams × 64 MiB:
 17 MB in 50 s, then no progress). The boundary is per *session*, between 64 and
 128 MiB of total stream bytes, and it moves down under sampling or on a slower
-host. A single stream is fine to 256 MiB. `perf trace` on a stalled WT run shows
-`epoll_wait` max 561 ms with frames outstanding: a session waiting on something
-that never wakes it. WAYF-57 fixed an idle-timer version of this on the same
-carrier; this one is not the idle timer.
+host. A single stream is fine to 256 MiB.~~
+
+**Neither 77,119,488 bytes nor the boundary it implied was a property of the
+carrier.** That byte count is where the load generator's reads split a frame
+header and its buffer was cleared (posthouse#8, `26077e8a`); the shape — 4 streams
+× 32 MiB, 128 MiB in one session — completes in 0.90–2.11 s over three trials on
+the fixed generator, every payload checked. The `posthouse-wt-client`
+reproduction is struck for the same reason: that client has kept a partial header
+since `d70701e` (`src/carrier/link/mod.rs`), so it never had this defect, and
+whatever that run measured has not been re-measured. No reader should inherit a
+per-session byte boundary on the WebTransport carrier: the only limit measured on
+this path is the admission tail in
+[getwtp/posthouse#13](https://github.com/getwtp/posthouse/issues/13).
 
 ### 2. The pinned `wtp` client cannot attach a WebTransport carrier
 

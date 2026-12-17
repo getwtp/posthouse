@@ -416,13 +416,11 @@ async function main() {
           const bytes = SUITE === "full" ? 256 * 1024 * 1024 : 64 * 1024 * 1024;
           await bulk(relay, origins, carrier, { bytes });
           if (carrier === "wt") {
-            // The WebTransport carrier stalls a session after about 64 MiB with
-            // several streams (reported in reports/WAYF-60.md, measured by this
-            // harness): 4 × 16 MiB completes, 4 × 32 MiB stops mid-transfer. The
-            // steady-state numbers are taken below that boundary.
-            // One stream per session: the carrier stalls a session with several
-            // large streams (reports/WAYF-60.md), so a multi-stream WT number
-            // would be a number for a stall.
+            // One stream per session, kept as the shape this table has always
+            // used. The "stalls after ~64 MiB with several streams" the old
+            // comment cited was this generator's own framing defect
+            // (posthouse#5, fixed in posthouse#8): on the fixed generator four
+            // streams complete to 128 MiB per session.
             await bulk(relay, origins, carrier, { sessions: 4, streams: 1, bytes: 64 * 1024 * 1024 });
           } else {
             await bulk(relay, origins, carrier, { sessions: 8, streams: 4, bytes });
@@ -488,9 +486,10 @@ async function attached(relay, origins, outDir) {
     running.push(child);
   }
   await new Promise((resolve) => setTimeout(resolve, 1500));
-  // A shape the carrier can finish: on WebTransport a session stalls after
-  // ~64-128 MiB with several streams (reports/WAYF-60.md), so the profiled load
-  // is one stream per session there.
+  // The profiled WT load is four sessions × 1 stream × 64 MiB, the shape this
+  // attach mode has always used. It was once chosen to stay below a supposed
+  // 64-128 MiB per-session stall; posthouse#8 showed that stall was this
+  // generator's framing defect, not the carrier.
   await runLoadgen([
     "--mode=bulk",
     ...base(carrier, relay),
