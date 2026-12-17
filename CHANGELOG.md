@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **`wtp` moves from `v1.7.0` to `v1.8.0`.** The pin's whole purpose is that
+  the wire has one implementation: the crate this relay links is the code the
+  browser loads as `wtp.wasm`. 1.8.0 carries
+  [translator#38](https://github.com/getwtp/translator/pull/38), which writes
+  `carrier` the way §3.5 asks — one entry per value — so a client built on the
+  crate attaches a WebTransport carrier here without help. `Cargo.lock` resolves
+  `wtp` to v1.8.0 (`41f5083`). No other dependency moves and the relay's own
+  behaviour is unchanged.
+- **`bench/profile`'s `repeated_carrier_caps` is gone.** That rewrite split the
+  1.7.0 client's single packed `carrier` entry into one entry per value before
+  `HELLO` left the harness, because this relay rightly refused the packed form
+  (`PROTOCOL_VIOLATION`, "webtransport is not in the offered carriers"). With the
+  pin moved the client emits the split offer itself, the harness sends its bytes
+  verbatim, and a WebTransport row of `bench/profile` is the proof: the offer
+  reaches the relay as `1`, `3`, `4` and the attach is accepted.
 ## 0.1.1 — the vendored contract pins the repeated-caps-entry rule
 
 A contract-copy patch. The wire gained no frame, field or capability, and this
