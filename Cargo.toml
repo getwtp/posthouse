@@ -27,7 +27,7 @@ path = "src/bin/wt_client/main.rs"
 [dependencies]
 # The wire codec, not a second implementation of it. Pinned to the same tag the
 # tree loads as `browser/wtp.wasm`. See README "Dependencies".
-wtp = { git = "https://github.com/getwtp/translator", tag = "v1.8.0" }
+wtp = { git = "https://github.com/getwtp/translator", tag = "v1.9.0" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
 tokio-tungstenite = "0.28"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }

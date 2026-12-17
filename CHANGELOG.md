@@ -19,6 +19,16 @@
   pin moved the client emits the split offer itself, the harness sends its bytes
   verbatim, and a WebTransport row of `bench/profile` is the proof: the offer
   reaches the relay as `1`, `3`, `4` and the attach is accepted.
+- **The pin moves again, to `wtp` v1.9.0, so every consumer names one tag.**
+  The relay, its bench, the browser path and the demo proxy now link the same
+  translator release, which is what makes the `vectors-parity` job mean
+  something: a diff in the vendored contract is then a diff in the wire
+  everybody ships. 1.9.0 splits `FLAG_DATAGRAMS` into carrier `3` and datagram
+  `4` ([translator#40](https://github.com/getwtp/translator/pull/40)); nothing
+  this relay decodes changes, and `bench/profile`'s client still offers `1`,
+  `3`, `4` because `Config::datagrams` implies `Config::webtransport`.
+  `Cargo.lock` resolves `wtp` to v1.9.0 (`266c07bf`).
+
 ## 0.1.1 — the vendored contract pins the repeated-caps-entry rule
 
 A contract-copy patch. The wire gained no frame, field or capability, and this
