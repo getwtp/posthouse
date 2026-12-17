@@ -7,7 +7,12 @@
 
 mod support;
 
-use support::{caps, connect, resume, resume_and_read, resumed, source, start, window, Carrier};
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use support::{
+    caps, connect, resume, resume_and_read, resumed, source, start, window, Carrier, Frame, State,
+};
 use wtp::frame;
 
 use posthouse::Config;
@@ -336,4 +341,187 @@ async fn what_is_held_for_a_resume_stays_under_the_session_cap() {
         .find(|entry| entry.stream == ids[ids.len() - 1])
         .unwrap_or_else(|| panic!("the newest stream survived: {answer:?}"));
     assert!(newest.sent_offset >= 65536, "it kept what was in flight");
+}
+
+/// Reads one message, files every stream's bytes, and credits the relay for
+/// exactly what arrived. The frames come back so a test can assert what the
+/// wire carried rather than infer it from an absent error.
+async fn read_streams(carrier: &mut Carrier, got: &mut BTreeMap<u32, Vec<u8>>) -> Vec<Frame> {
+    let frames = carrier.read().await;
+    let mut credit: BTreeMap<u32, u32> = BTreeMap::new();
+    for f in &frames {
+        if f.kind == frame::DATA {
+            got.entry(f.stream)
+                .or_default()
+                .extend_from_slice(&f.payload);
+            *credit.entry(f.stream).or_default() += f.payload.len() as u32;
+        }
+    }
+    for (id, n) in credit {
+        if n > 0 {
+            carrier.send(&window(id, n)).await;
+            carrier.send(&window(0, n)).await;
+        }
+    }
+    frames
+}
+
+/// §7.2: sends `RESUME` and reads until `RESUMED`, filing every stream's bytes
+/// into the same map, because the relay may answer and replay together.
+async fn resume_into(
+    carrier: &mut Carrier,
+    entries: &[(u32, u32, u32, u8, u16)],
+    got: &mut BTreeMap<u32, Vec<u8>>,
+) -> Vec<State> {
+    carrier.send(&resume(entries)).await;
+    for _ in 0..16 {
+        let frames = read_streams(carrier, got).await;
+        for f in &frames {
+            if let Some(answer) = resumed(f) {
+                return answer;
+            }
+        }
+        assert!(!frames.is_empty(), "the carrier closed before RESUMED");
+    }
+    panic!("no RESUMED before the carrier went quiet");
+}
+
+fn len_on(got: &BTreeMap<u32, Vec<u8>>, id: u32) -> usize {
+    got.get(&id).map_or(0, Vec::len)
+}
+
+/// The discriminator, capacity direction (§7.1, §7.5): a carrier that presents
+/// the session token and sends no `RESUME` joins the session and fences
+/// nothing. The first carrier's stream keeps flowing and is never reset, and the
+/// new carrier serves new streams.
+#[tokio::test]
+async fn a_capacity_attach_fences_nothing_and_the_first_carrier_keeps_serving() {
+    let bytes = payload();
+    let port = source(bytes.clone()).await;
+    let relay = start(config()).await;
+
+    let mut a = Carrier::open(relay.addr).await;
+    let token = a.hello(&[], &caps(true)).await.session;
+    a.send(&connect(1, port)).await;
+    let mut got = BTreeMap::new();
+    while len_on(&got, 1) < 200_000 {
+        read_streams(&mut a, &mut got).await;
+    }
+    let before = len_on(&got, 1);
+
+    // The same session's next token, presented by a second carrier that sends no
+    // `RESUME`: capacity, not recovery (§8.4).
+    let mut b = Carrier::open(relay.addr).await;
+    b.hello(&token, &caps(true)).await;
+    b.send(&connect(3, port)).await;
+
+    // The first carrier says so on the wire, and keeps saying it: a hundred
+    // kilobytes more of its stream, in messages that never end it or the
+    // session. A carrier that had been fenced would go silent here.
+    let mut carried = before;
+    while len_on(&got, 1) < before + 100_000 {
+        let frames = read_streams(&mut a, &mut got).await;
+        assert!(
+            !frames.is_empty(),
+            "the first carrier is still open after the capacity attach"
+        );
+        assert!(
+            frames
+                .iter()
+                .all(|f| !matches!(f.kind, frame::RESET | frame::ERROR | frame::GOAWAY)),
+            "a capacity attach fences nothing on the first carrier: {frames:?}"
+        );
+        assert!(
+            len_on(&got, 1) > carried,
+            "stream 1 kept making progress: {frames:?}"
+        );
+        carried = len_on(&got, 1);
+    }
+
+    // The new carrier is a real carrier: new streams go there, and neither
+    // stream's bytes are disturbed.
+    let frames = read_streams(&mut b, &mut got).await;
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.kind == frame::DATA && f.stream == 3),
+        "the new carrier serves new streams: {frames:?}"
+    );
+    assert_eq!(&got[&1][..], &bytes[..len_on(&got, 1)]);
+    assert_eq!(&got[&3][..], &bytes[..len_on(&got, 3)]);
+}
+
+/// The discriminator, recovery direction (§7.5): the carrier a stream was on is
+/// gone, so a `RESUME` on a new carrier moves that stream — and only that one.
+/// A stream on another, still-live carrier of the same session is untouched.
+#[tokio::test]
+async fn a_resume_moves_the_dead_carriers_streams_and_leaves_the_live_one_alone() {
+    let bytes = payload();
+    let port = source(bytes.clone()).await;
+    let relay = start(config()).await;
+
+    let mut a = Carrier::open(relay.addr).await;
+    let token = a.hello(&[], &caps(true)).await.session;
+    a.send(&connect(1, port)).await;
+    let mut got = BTreeMap::new();
+    while len_on(&got, 1) < 200_000 {
+        read_streams(&mut a, &mut got).await;
+    }
+
+    // A second, live carrier with a stream of its own. It is what the fence must
+    // not touch: it shares the token and nothing else.
+    let mut b = Carrier::open(relay.addr).await;
+    let next = b.hello(&token, &caps(true)).await.session;
+    b.send(&connect(3, port)).await;
+    while len_on(&got, 3) < 100_000 {
+        read_streams(&mut b, &mut got).await;
+    }
+    let moved_at = len_on(&got, 1);
+
+    a.lose().await;
+    // Wait until the relay really holds the stream with no carrier, rather than
+    // racing its carrier task: §7.5's retention is the precondition of the move.
+    let mut held = 0;
+    for _ in 0..200 {
+        held = relay.shared.sessions.retained_totals().0;
+        if held > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(held > 0, "the stream outlived the carrier it was on");
+
+    let mut c = Carrier::open(relay.addr).await;
+    c.hello(&next, &caps(true)).await;
+    let answer = resume_into(&mut c, &[(1, moved_at as u32, 0, 0, 0)], &mut got).await;
+    assert_eq!(
+        answer.len(),
+        1,
+        "one stream moved, and it is the dead carrier's: {answer:?}"
+    );
+    assert_eq!(answer[0].stream, 1);
+
+    // The live carrier's stream keeps working, and nothing reset it: the fence
+    // is scoped to the carrier the resumed streams came off (§7.5).
+    let frames = read_streams(&mut b, &mut got).await;
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.kind == frame::DATA && f.stream == 3),
+        "stream 3 still flows on its own carrier: {frames:?}"
+    );
+    assert!(
+        frames.iter().all(|f| f.kind != frame::RESET),
+        "the live carrier's stream was not reset: {frames:?}"
+    );
+
+    while len_on(&got, 1) < moved_at + 100_000 {
+        read_streams(&mut c, &mut got).await;
+    }
+    assert_eq!(
+        &got[&1][..],
+        &bytes[..len_on(&got, 1)],
+        "the resumed stream is byte-identical across the move"
+    );
+    assert_eq!(&got[&3][..], &bytes[..len_on(&got, 3)]);
 }
