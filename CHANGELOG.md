@@ -1,5 +1,94 @@
 # Changelog
 
+## 0.1.3 — a frame cannot end the relay, and the ceiling is every window's
+
+Two defects an unauthenticated peer could reach, both measured before they were
+fixed. The first one leads, because it is the one that matters: nine bytes ended
+the relay process and every session it was carrying. The second is a bound this
+relay published and did not enforce.
+
+### Fixed
+
+- **A nine-byte `RESUME` cannot end the relay** ([#29](https://github.com/getwtp/posthouse/pull/29),
+  [posthouse#27](https://github.com/getwtp/posthouse/issues/27)). `RESUME`'s entry
+  count went to `Vec::with_capacity` before the payload had shown it could hold
+  that many entries, so `0f 00 00 05 ff ff ff ff 0f` — a count of `0xffff_ffff`
+  with nothing behind it — asked the allocator for 68,719,476,720 bytes, and an
+  allocation that size fails by aborting the process rather than returning an
+  error. One frame, sent after an ordinary v2 `HELLO` that negotiated
+  `stream-resume`, killed every session on the relay.
+  - The count is now bounded by the bytes that arrived before anything is
+    reserved: an entry is at least six bytes, so a count past `payload.len() / 6`
+    is `PROTOCOL_VIOLATION` on that carrier and no table at all
+    (`codec::resume_entries`).
+  - The fix is deliberately two layers, because either one alone is fragile.
+    The bound above is the relay's own, so its availability does not depend on a
+    dependency release, and a regression inside the codec is a refusal here
+    instead of an abort. The pin below bounds the same count — and every other
+    length a peer chooses — inside the decoder, so the relay's check is not the
+    only guard.
+  - `tests/resume_flood.rs` is the gate, at the wire: a witness stream on another
+    session is mid-transfer before the frame arrives, gets `PROTOCOL_VIOLATION`
+    and a closed carrier for its attacker rather than a dead process, keeps
+    echoing bytes afterwards, and a session opened after the event handshakes
+    with `stream-resume` still negotiated. `tests/resume_bound.rs` is the same
+    rule as arithmetic, under a counting allocator: 80 bytes, where the pre-fix
+    build asked for 68.7 GB.
+- **The window ceiling is enforced on every stream** ([#30](https://github.com/getwtp/posthouse/pull/30),
+  [posthouse#28](https://github.com/getwtp/posthouse/issues/28)). `WINDOW_CEILING`
+  was checked for stream 0 and not for streams 1 and above, so one `WINDOW` frame
+  raised a stream's window from 256 KiB to 4 GiB (`Window::grant` saturates), and
+  the replay buffer keeps every byte the origin delivers until the client
+  confirms it — 400 MiB delivered measured +391.8 MiB of RSS, against +9.2 MiB
+  with `--stream-resume=off`. Draft 01 §7 makes this a MUST, not a policy: "if
+  the sum of a window and its increments would exceed 2^31−1, the receiver MUST
+  `RESET` the stream with `FLOW_CONTROL_ERROR`". A grant past the ceiling now
+  ends that stream with that code and leaves its carrier and session serving; a
+  stream whose origin side has ended but whose bytes are still queued is judged
+  by the same ceiling. Stream 0 keeps its carrier-level refusal, which stream 0
+  needs because it cannot be reset (draft 02 §9.3).
+  - **A conforming client cannot notice.** It never grants past the ceiling, so
+    no client's window behaves differently. `tests/window_ceiling.rs` holds both
+    directions: the past-the-ceiling grant is reset while a second stream on the
+    same carrier keeps carrying bytes, and 768 KiB still completes on a 4 MiB
+    grant, so a relay that refused every stream `WINDOW` fails the second test.
+
+### Changed
+
+- **`wtp` moves from `v1.9.0` to `v1.10.1`.** This is part of the availability
+  fix, not housekeeping: 1.10.1 is the release that bounds the peer-chosen
+  lengths inside the codec — the `RESUME`/`RESUMED` entry count, `HELLO`'s
+  session, token and caps lengths, `CONNECT`'s options, and `parse_frame`'s
+  length − so the decoder is bounded as well as the relay. `Cargo.lock` resolves
+  `wtp` to v1.10.1 (`40a62f5f`). 1.10.0's host-ABI additions (`waf_open_on`) are
+  not used here and change nothing this relay decodes.
+
+### Documentation
+
+- **The memory table states what the code does.** The per-stream replay row said
+  "at most one stream window (256 KiB)", which was true only of a client that
+  grants credit as it consumes — a client may legitimately grant up to 2^31−1 and
+  the ledger retains what the origin delivers until it confirms. The row now
+  states the real bound (the credit granted, up to the ceiling). A new row states
+  the number that covers a whole carrier: the session window, 8 MiB by default
+  with the same ceiling, because every unconfirmed byte is charged to both
+  ledgers. The worst-case paragraph says which client its 96/144 MiB figures
+  describe, and the design note about a window overflow ending the carrier now
+  says that is true only of stream 0.
+
+What this release does **not** contain:
+
+- No wire change: the frames, the capability set and the vectors are the same
+  bytes v0.1.2 shipped. Both fixes decide more carefully about a frame that a
+  conforming peer never sends.
+- No change to how the relay treats the Node reference relay's behaviour as the
+  contract. The reference `relay/` in getwtp/wayfarer still grants whatever a
+  `WINDOW` names, so `posthouse` is now the stricter of the two on a frame draft
+  01 §7 refuses; that is being fixed there, in its own change, and it is not in
+  this release.
+- The interop matrix job and the browser-over-WebTransport gate, which live in
+  the contract repository and run there against this tag.
+
 ## 0.1.2 — a resumed stream ends, and the retained table is one budget
 
 Three fixes in the resumption path, one bound on what the WebSocket transport
