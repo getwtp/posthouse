@@ -89,7 +89,7 @@ async fn an_end_the_origin_delivered_before_the_drop_reaches_the_client_after_re
     // the `FIN` either, and the client's offset at the seam is the window's end.
     let mut got: Vec<u8> = Vec::new();
     while got.len() < hello.init_stream_window as usize {
-        let frames = a.read_quiet(Duration::from_millis(500)).await;
+        let frames = a.read_quiet(QUIET).await;
         if frames.is_empty() {
             panic!(
                 "the relay wrote {} of its own {} B window and stopped",
@@ -160,7 +160,7 @@ async fn a_stream_the_drop_caught_mid_read_keeps_reading_its_origin() {
     // so the relay is parked with the origin half-read when the carrier goes.
     let mut got: Vec<u8> = Vec::new();
     while got.len() < hello.init_stream_window as usize {
-        let frames = a.read_quiet(Duration::from_millis(500)).await;
+        let frames = a.read_quiet(QUIET).await;
         if frames.is_empty() {
             panic!("the relay wrote {} B and stopped", got.len());
         }
@@ -237,7 +237,7 @@ async fn a_pump_parked_between_carriers_delivers_the_chunk_it_holds_after_resume
     // and parks there instead of ending.
     let mut got: Vec<u8> = Vec::new();
     while got.len() < 300_000 {
-        let frames = a.read_quiet(Duration::from_millis(500)).await;
+        let frames = a.read_quiet(QUIET).await;
         assert!(!frames.is_empty(), "the relay stopped at {} B", got.len());
         let mut credit = 0u32;
         for frame in frames {
