@@ -19,6 +19,15 @@ use crate::udp;
 /// §9.3: the ceiling both ledgers share.
 const WINDOW_CEILING: u64 = 0x7fff_ffff;
 
+/// Draft 01 §7: whether a `WINDOW` increment would take a window past the
+/// ceiling. A window the scheduler no longer holds cannot grow.
+fn over_ceiling(available: Option<u32>, increment: u32) -> bool {
+    match available {
+        Some(left) => left as u64 + increment as u64 > WINDOW_CEILING,
+        None => false,
+    }
+}
+
 /// §4.2: the `parent` option is a varint stream id. A value that is not one is a
 /// malformed CONNECT, which `parse` has already refused, so a miss here means no
 /// parent at all.
@@ -447,8 +456,7 @@ impl Conn {
         if f.stream == 0 {
             // §9.3: stream 0 cannot be reset, so passing the ceiling is a carrier
             // fault rather than a stream one.
-            let after = self.send_window.available() as u64 + increment as u64;
-            if after > WINDOW_CEILING {
+            if over_ceiling(Some(self.send_window.available()), increment) {
                 return Err(Fatal::new(FLOW_CONTROL_ERROR, "session window overflow"));
             }
             self.send_window.grant(increment);
@@ -463,6 +471,12 @@ impl Conn {
             // the scheduler may still hold its last bytes: the credit for them
             // is still the client's to give.
             Lookup::Missing => {
+                if over_ceiling(self.sched.available(f.stream), increment) {
+                    session.end_stream(f.stream);
+                    self.refuse(f.stream, FLOW_CONTROL_ERROR, "stream window overflow")
+                        .await;
+                    return Ok(());
+                }
                 self.sched.grant(f.stream, increment);
                 self.pump().await;
                 Ok(())
@@ -479,6 +493,19 @@ impl Conn {
                 // treated as an error — the tolerance draft 01 gives a `WINDOW`
                 // for a closed stream.
                 if slot.kind == StreamKind::Udp {
+                    return Ok(());
+                }
+                // Draft 01 §7 gives *every* window the same ceiling and the same
+                // remedy: a grant that would take the sum past 2^31−1 is the
+                // stream's fault, and the stream is reset. Stream 0 has its own
+                // arm above because it cannot be reset. This is also what bounds
+                // this stream's replay buffer: the ledger keeps what it sent and
+                // the client has not confirmed, which the window is what allows
+                // (posthouse#28).
+                if over_ceiling(Some(slot.send_window.available()), increment) {
+                    session.end_stream(f.stream);
+                    self.refuse(f.stream, FLOW_CONTROL_ERROR, "stream window overflow")
+                        .await;
                     return Ok(());
                 }
                 slot.send_window.grant(increment);

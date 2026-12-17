@@ -181,6 +181,14 @@ impl Scheduler {
         }
     }
 
+    /// The credit a queued stream still has, so a `WINDOW` for it is judged
+    /// against the same ceiling as any other stream's (draft 01 §7).
+    pub fn available(&self, id: u32) -> Option<u32> {
+        self.streams
+            .get(&id)
+            .map(|stream| stream.window.available())
+    }
+
     /// Moves a stream to the pacing group its socket settled on: the resolved
     /// `(address, port)`, not the name the client asked for.
     pub fn rebind(&mut self, id: u32, dest: String) {
