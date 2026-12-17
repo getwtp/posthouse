@@ -257,7 +257,15 @@ impl Conn {
             Inbound::Control(bytes) => self.on_message(&bytes).await,
             Inbound::Stream(id, bytes) => self.on_stream_frames(id, &bytes).await,
             Inbound::Bind(id) => {
-                self.on_bind(id);
+                // §3.5.1: adopting a client-opened stream is what gives that
+                // stream somewhere to write, and it is the only event that can.
+                // Bytes the rotation passed over while the stream had no
+                // channel are queued here, and a client waiting for its answer
+                // sends nothing that would wake this carrier again — so the
+                // adoption itself has to run the rotation.
+                if self.on_bind(id) && !self.pump().await {
+                    return Err(Fatal::new(0, ""));
+                }
                 Ok(())
             }
             Inbound::Datagram(bytes) => self.on_datagram(&bytes).await,
@@ -571,16 +579,19 @@ impl Conn {
 
     /// A client-opened WebTransport stream: adopt it when it is one of this
     /// carrier's own, or leave it parked until its `CONNECT` arrives (§8.3).
-    fn on_bind(&mut self, id: u32) {
+    /// `true` when this call is what made the stream writable, which is a change
+    /// the rotation has to be told about (§3.5.1).
+    fn on_bind(&mut self, id: u32) -> bool {
         let Some(session) = self.session.clone() else {
-            return;
+            return false;
         };
         match session.lookup(self.id, id) {
-            crate::session::Lookup::Pinned(_) => {
-                self.link.attach(id);
+            crate::session::Lookup::Pinned(_) => self.link.attach(id),
+            crate::session::Lookup::Misbound => {
+                self.link.forget_stream(id);
+                false
             }
-            crate::session::Lookup::Misbound => self.link.forget_stream(id),
-            crate::session::Lookup::Missing => {}
+            crate::session::Lookup::Missing => false,
         }
     }
 

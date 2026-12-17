@@ -48,17 +48,21 @@ jobs:
       # The generator is its own crate, so the relay's gates do not cover it —
       # and it is where the WebTransport carrier's reassembly lives on the
       # client side (posthouse#5).
-      - name: The load generator's own tests
+      - name: The load generator's own tests, and the binary the gates drive
         run: |
           cargo fmt --check --manifest-path bench/profile/Cargo.toml
           cargo clippy --manifest-path bench/profile/Cargo.toml --all-targets -- -D warnings
           cargo test --manifest-path bench/profile/Cargo.toml
+          cargo build --release --manifest-path bench/profile/Cargo.toml
       - name: Rust↔Node interop, both directions
         run: node test/interop.mjs
       - name: UDP associations and datagrams — echo, loss, oversize, flood caps
         run: node test/datagram.mjs
       - name: WebTransport carrier — transfer, refusals, a stalled stream under loss
         run: node test/webtransport.mjs
+      # posthouse#13: admission under saturation, and the ordering it exposes.
+      - name: Admission under saturation — every probe admitted into load completes
+        run: node test/saturation.mjs
       - name: Soak — 64 MiB and 100 streams
         run: node test/soak.mjs --bytes=67108864 --streams=100 --seconds=10
       - name: Coupling on WebTransport, one trial (a correctness check)

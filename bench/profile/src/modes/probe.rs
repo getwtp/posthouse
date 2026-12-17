@@ -21,6 +21,7 @@ pub async fn run(args: &Args, meter: &Meter, factory: &Factory) -> Result<(), St
     let interval = Duration::from_millis(args.num("probe-interval-ms", 100));
     let probe_bytes: u64 = args.num("probe-bytes", 1024);
     let timeout = Duration::from_secs(args.num("timeout-secs", 120));
+    let open_delay = Duration::from_millis(args.num("open-delay-ms", 0));
     let host = args.or("origin-host", "127.0.0.1");
     let small_port: u16 = args.num("small-port", 9001);
 
@@ -36,6 +37,7 @@ pub async fn run(args: &Args, meter: &Meter, factory: &Factory) -> Result<(), St
             let mut conn = factory.open().await?;
             conn.handshake(timeout).await?;
             let ready = started.elapsed().as_micros() as u64;
+            conn.delay_streams(open_delay);
             conn.open(&host, small_port).await?;
             let end = Instant::now() + timeout;
             let mut got = 0u64;

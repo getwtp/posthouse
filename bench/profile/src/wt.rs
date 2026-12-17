@@ -54,6 +54,10 @@ pub struct Wt {
     pending: VecDeque<Vec<u8>>,
     preface_seen: bool,
     preface_sent: bool,
+    /// §3.5.1: how long after the `CONNECT` this client opens the stream that
+    /// carries it. Zero is a well-behaved client; a positive value reproduces
+    /// the ordering a saturated relay produces (posthouse#13).
+    stream_delay: Duration,
 }
 
 impl Wt {
@@ -129,7 +133,14 @@ impl Wt {
             pending: VecDeque::new(),
             preface_seen: false,
             preface_sent: false,
+            stream_delay: Duration::ZERO,
         })
+    }
+
+    /// Holds the per-stream stream back behind its `CONNECT` by `delay`, which
+    /// is how a harness reproduces the ordering a saturated relay produces.
+    pub fn delay_streams(&mut self, delay: Duration) {
+        self.stream_delay = delay;
     }
 
     /// Routes the client's queued frames to the channel each belongs on. The
@@ -179,14 +190,22 @@ impl Wt {
                 // §3.5.1: the stream has its own reliable channel, and the relay
                 // writes that stream's frames there. It is opened before the
                 // `CONNECT` goes out so the relay never holds a frame for a
-                // channel that does not exist yet.
-                if id != 0 && !self.streams.contains_key(&id) {
+                // channel that does not exist yet — unless the harness asked for
+                // the reverse (`--open-delay-ms`), which is the ordering a relay
+                // busy enough to dial and answer first produces (posthouse#13).
+                let fresh = id != 0 && !self.streams.contains_key(&id);
+                let delayed = !self.stream_delay.is_zero();
+                if fresh && !delayed {
                     self.open_stream(id).await?;
                 }
                 self.control
                     .write_all(&out[offset..offset + used])
                     .await
                     .map_err(|err| format!("control write: {err}"))?;
+                if fresh && delayed {
+                    tokio::time::sleep(self.stream_delay).await;
+                    self.open_stream(id).await?;
+                }
             } else {
                 if !self.streams.contains_key(&id) {
                     self.open_stream(id).await?;
