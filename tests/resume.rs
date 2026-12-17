@@ -60,15 +60,31 @@ async fn a_token_reattaches_the_same_session_inside_the_grace_window() {
     assert_eq!(relay.shared.sessions.len(), 1, "the session was restored");
 
     // §8.5: id 1 belongs to the session this carrier just joined, so a second
-    // CONNECT on it is an invalid stream rather than a new one. A fresh session
-    // would have opened it.
+    // CONNECT on it is an invalid stream rather than a new one. It is that
+    // stream's fault — the carrier and the session survive it — where a fresh
+    // session would simply have opened the id.
     b.send(&connect(1, port)).await;
-    let frames = b.read_until(frame::ERROR).await;
-    let error = frames
+    let frames = b.read_until(frame::RESET).await;
+    let reset = frames
         .iter()
-        .find(|f| f.kind == frame::ERROR)
-        .expect("the reused id ends the carrier");
-    assert_eq!(error.code(), wtp::code::INVALID_STREAM);
+        .find(|f| f.kind == frame::RESET && f.stream == 1)
+        .expect("the used id is refused as a stream");
+    assert_eq!(reset.code(), wtp::code::INVALID_STREAM);
+    assert!(
+        frames.iter().all(|f| f.kind != frame::ERROR),
+        "a used id is not a carrier fault: {frames:?}"
+    );
+
+    // The session still works: a fresh id opens on the same carrier.
+    b.send(&connect(3, port)).await;
+    b.send(&data(3, b"second")).await;
+    let frames = b.read_until(frame::DATA).await;
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.kind == frame::DATA && f.stream == 3),
+        "the carrier and session survived the refusal: {frames:?}"
+    );
 }
 
 /// §8.4: the quota is the session's, not the carrier's, so bytes spent before the

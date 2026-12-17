@@ -523,3 +523,57 @@ async fn an_expired_session_answers_an_empty_resumed_rather_than_an_outage() {
         "the carrier carries new streams after the expiry: {frames:?}"
     );
 }
+
+/// §8.5, §7.4: an id the session has already used is `INVALID_STREAM` for that
+/// stream, after the handshake as well as inside the window. It is a stream
+/// fault: the carrier survives and a fresh id still works.
+#[tokio::test]
+async fn a_connect_on_a_used_id_is_a_stream_fault_after_the_window() {
+    let port = support::echo().await;
+    let relay = start(config()).await;
+
+    let mut a = Carrier::open(relay.addr).await;
+    let token = a.hello(&[], &caps(true)).await.session;
+    a.send(&connect(1, port)).await;
+    a.send(&ping(b"fence")).await;
+    let seen = until(&mut a, |f| f.kind == frame::PONG).await;
+    assert!(seen.iter().any(|f| f.kind == frame::PONG));
+    a.lose().await;
+
+    let mut b = Carrier::open(relay.addr).await;
+    b.hello(&token, &caps(true)).await;
+    b.send(&resume(&[(1, 0, 0, 0, 0)])).await;
+    let frames = until(&mut b, |f| f.kind == frame::RESUMED).await;
+    assert!(
+        frames.iter().any(|f| f.kind == frame::RESUMED),
+        "the handshake answered: {frames:?}"
+    );
+
+    // After `RESUMED`, not inside the window: §8.5's "an id at or below the
+    // session's highest used is INVALID_STREAM" is the stream's fault.
+    b.send(&connect(1, port)).await;
+    let frames = until(&mut b, |f| f.kind == frame::RESET && f.stream == 1).await;
+    let refusal = frames
+        .iter()
+        .find(|f| f.kind == frame::RESET && f.stream == 1)
+        .unwrap_or_else(|| panic!("the used id was not refused: {frames:?}"));
+    assert_eq!(refusal.code(), wtp::code::INVALID_STREAM);
+    assert!(
+        frames.iter().all(|f| f.kind != frame::ERROR),
+        "a used id is a stream fault, never a carrier one: {frames:?}"
+    );
+
+    // The carrier and the session survive it.
+    b.send(&connect(3, port)).await;
+    b.send(&data(3, b"still here")).await;
+    let frames = until(&mut b, |f| {
+        f.kind == frame::DATA && f.stream == 3 && f.payload == b"still here"
+    })
+    .await;
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.kind == frame::DATA && f.stream == 3 && f.payload == b"still here"),
+        "a fresh id carries bytes after the refusal: {frames:?}"
+    );
+}

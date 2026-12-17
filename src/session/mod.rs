@@ -371,10 +371,13 @@ impl Session {
         }
         let mut inner = self.inner.lock().expect("session");
         if id <= inner.last_stream_id {
-            return Err(OpenFailure::Fault(Error::new(
+            // §8.5: a used id is that stream's fault, not the carrier's. It is a
+            // refusal so `on_connect` answers `RESET`/`INVALID_STREAM` and the
+            // session survives.
+            return Err(OpenFailure::Refused(
                 code::INVALID_STREAM,
                 "stream id reused",
-            )));
+            ));
         }
         inner.last_stream_id = id;
         let count = inner
