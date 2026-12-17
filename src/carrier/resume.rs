@@ -18,7 +18,7 @@ use wtp::wire::resume::{self, StreamState};
 use super::{Conn, Fatal};
 use crate::codec;
 use crate::sched::Item;
-use crate::session::{OpenStream, Rebind};
+use crate::session::{retention_window_reason, OpenStream, Rebind};
 
 /// How long the relay waits for a fenced carrier to close before it gives up on
 /// the answer. It is already being closed by its own task, so this is a hang
@@ -111,6 +111,18 @@ impl Conn {
                         .await;
                     session.end_stream(entry.stream);
                 }
+                Rebind::OverRetained { retained, window } => {
+                    // §7.4: more unacknowledged bytes than the window it would
+                    // resume into. A retention limit on this stream, not a peer
+                    // fault, so the code and the reason both say so.
+                    self.refuse(
+                        entry.stream,
+                        INTERNAL,
+                        &retention_window_reason(retained, window),
+                    )
+                    .await;
+                    session.end_stream(entry.stream);
+                }
                 Rebind::Unknown => {}
             }
         }
@@ -145,9 +157,27 @@ impl Conn {
             slot.gate.clone(),
         );
         let ledger = slot.ledger.lock().expect("ledger");
-        // §7.4: only bytes at or above the offset the client reported.
-        for chunk in ledger.replay_from(entry.recv_offset).unwrap_or_default() {
-            self.sched.push(entry.stream, Item::Data(chunk));
+        // §7.4: only bytes at or above the offset the client reported, and
+        // split at the sent mark. Below it they are a retransmission of bytes the
+        // window it resumed into is already charged for, so writing them must not
+        // spend that window twice. Above it they are bytes a dead carrier accepted
+        // and never wrote: they are the stream's next bytes, and they spend the
+        // window like any other new bytes — which is why a replay that carried
+        // them as one piece could put more on the wire than the peer granted.
+        let sent = ledger.sent();
+        for (chunk, end) in ledger.replay_from(entry.recv_offset).unwrap_or_default() {
+            let start = end - chunk.len() as u32;
+            if end <= sent {
+                self.sched.push(entry.stream, Item::Replay(chunk, end));
+            } else if start >= sent {
+                self.sched.push(entry.stream, Item::Data(chunk));
+            } else {
+                let cut = (sent - start) as usize;
+                self.sched
+                    .push(entry.stream, Item::Replay(chunk.slice(..cut), sent));
+                self.sched
+                    .push(entry.stream, Item::Data(chunk.slice(cut..)));
+            }
         }
         // A half-close the client may have missed is repeated; the client's own
         // `FIN` is already known to the origin socket, so nothing is replayed

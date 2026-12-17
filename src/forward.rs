@@ -248,78 +248,64 @@ async fn forward(mut stream: Stream, socket: TcpStream) {
                 // one chunk in hand.
                 stream.gate.room().await;
                 let bytes = Bytes::copy_from_slice(&buf[..n]);
-                // §7.2: the bytes join the replay buffer only once a carrier has
-                // taken them. A chunk this task is still holding through a gap is
-                // its own to deliver when a route comes back, and recording it
-                // first would have the resume hand it over twice.
-                let sent = stream
-                    .slot
-                    .route
-                    .send(CarrierMsg::Data {
-                        id: stream.id,
-                        bytes: bytes.clone(),
-                    })
-                    .await;
-                if !sent {
-                    break;
-                }
+                // §7.4, §8.4: retention is reserved before the bytes can be
+                // handed to a carrier, and the carrier puts them in the replay
+                // buffer in the same step that queues them. Reserving here rather
+                // than buffering here is what keeps a chunk this task still holds
+                // through a gap *out* of the buffer: the resume replays the buffer,
+                // and this task delivers this chunk, so neither can be the second
+                // copy of the other.
                 if stream.resume {
-                    let mut held = bytes;
                     let mut ended = false;
                     loop {
-                        // The guard is dropped before the arms below await: a
-                        // lock held across a carrier write is a parked stream
-                        // holding the ledger its task needs.
-                        let stored = stream
-                            .slot
-                            .ledger
-                            .lock()
-                            .expect("ledger")
-                            .read_from_origin(held);
-                        match stored {
-                            Ok(()) => break,
-                            Err(bytes) => {
-                                held = bytes;
-                                // §7.4, §8.4: the session is at its retention
-                                // cap. Its remedy is that the stream holding the
-                                // most bytes is ended and freed — this one when
-                                // it is that stream — rather than the session
-                                // growing past the documented number.
-                                match stream.session.evict_for_retention(stream.id) {
-                                    Eviction::Stream(victim, slot) => {
-                                        slot.route
-                                            .send_or_drop(CarrierMsg::Reset {
-                                                id: victim,
-                                                code: INTERNAL,
-                                                reason: retention_reason(
-                                                    stream.cfg.session_retained_cap,
-                                                ),
-                                            })
-                                            .await;
-                                    }
-                                    Eviction::Requesting | Eviction::Nothing => {
-                                        stream.slot.ledger.lock().expect("ledger").clear();
-                                        let reason =
-                                            retention_reason(stream.cfg.session_retained_cap);
-                                        stream
-                                            .slot
-                                            .route
-                                            .send(CarrierMsg::Reset {
-                                                id: stream.id,
-                                                code: INTERNAL,
-                                                reason,
-                                            })
-                                            .await;
-                                        ended = true;
-                                        break;
-                                    }
-                                }
+                        if stream.slot.ledger.lock().expect("ledger").reserve(n) {
+                            break;
+                        }
+                        // The session is at its retention cap. Its remedy is that
+                        // the stream holding the most bytes is ended and freed —
+                        // this one when it is that stream — rather than the
+                        // session growing past the documented number.
+                        match stream.session.evict_for_retention(stream.id) {
+                            Eviction::Stream(victim, slot) => {
+                                slot.route
+                                    .send_or_drop(CarrierMsg::Reset {
+                                        id: victim,
+                                        code: INTERNAL,
+                                        reason: retention_reason(stream.cfg.session_retained_cap),
+                                    })
+                                    .await;
+                            }
+                            Eviction::Requesting | Eviction::Nothing => {
+                                stream.slot.ledger.lock().expect("ledger").clear();
+                                let reason = retention_reason(stream.cfg.session_retained_cap);
+                                stream
+                                    .slot
+                                    .route
+                                    .send(CarrierMsg::Reset {
+                                        id: stream.id,
+                                        code: INTERNAL,
+                                        reason,
+                                    })
+                                    .await;
+                                ended = true;
+                                break;
                             }
                         }
                     }
                     if ended {
                         break;
                     }
+                }
+                let sent = stream
+                    .slot
+                    .route
+                    .send(CarrierMsg::Data {
+                        id: stream.id,
+                        bytes,
+                    })
+                    .await;
+                if !sent {
+                    break;
                 }
             }
         }

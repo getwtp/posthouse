@@ -274,6 +274,13 @@ pub fn retention_reason(cap: usize) -> String {
     format!("session retention cap ({cap} bytes)")
 }
 
+/// §7.4's reason for a stream that arrives at a resume retaining more than the
+/// window it would resume into. It names both numbers, so a client sees that this
+/// relay's retention limit ended the stream and not its own offset.
+pub fn retention_window_reason(retained: u32, window: u32) -> String {
+    format!("stream retention limit ({retained} bytes retained, {window} window)")
+}
+
 /// The stream a frame names, from the point of view of the carrier that carried
 /// it.
 pub enum Lookup {

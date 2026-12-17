@@ -126,6 +126,13 @@ async fn an_end_the_origin_delivered_before_the_drop_reaches_the_client_after_re
     );
     assert!(!finished, "no FIN could have been written before the drop");
 
+    // §7.4, §9.1: this client consumed every byte it received and credited
+    // none of it, and the credit it *did* grant went to a carrier that is gone —
+    // which is worth nothing. Everything it holds is charged to the new carrier's
+    // window, so it releases what it consumed here rather than assuming a second
+    // window behind the first.
+    b.send(&window(1, before_drop as u32)).await;
+
     // The rest of the payload, and its end, both have to arrive here.
     let ended = finished || drain(&mut b, &mut got).await;
     assert_eq!(
@@ -181,6 +188,11 @@ async fn a_stream_the_drop_caught_mid_read_keeps_reading_its_origin() {
         answer[0].sent_offset < bytes.len() as u32,
         "the drop caught the origin half-read, which is the case this test is: {answer:?}"
     );
+
+    // §7.4, §9.1: the client read its whole window and credited none of it,
+    // so what the relay retains is charged to the new carrier's window and this
+    // is the release that gives the stream a window to go on reading into.
+    b.send(&window(1, before_drop as u32)).await;
 
     let ended = drain(&mut b, &mut got).await;
     assert_eq!(

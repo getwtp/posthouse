@@ -375,9 +375,12 @@ async fn a_reset_after_resumed_is_reported_running_then_ends_the_stream() {
 }
 
 /// §7.4, §9.4: a stream resumed onto a carrier starts with that carrier's
-/// `init_stream_window`, not the one it was lost on. Asserted on the wire: the
-/// relay writes exactly the new carrier's window and not a byte more until a
-/// `WINDOW` releases one.
+/// `init_stream_window`, not the one it was lost on — and what it holds after
+/// `RESUMED` is its *total* send window, never additional credit on top of what
+/// either side already holds. Asserted on the wire: the bytes the client already
+/// had plus the bytes this carrier writes are exactly the new window, so a
+/// stream that retained a window on the lost carrier does not get a second one
+/// behind it.
 #[tokio::test]
 async fn a_resumed_stream_takes_the_new_carriers_stream_window() {
     let lost_window = 32_768u32;
@@ -420,9 +423,13 @@ async fn a_resumed_stream_takes_the_new_carriers_stream_window() {
         .filter(|f| f.kind == frame::DATA && f.stream == 1)
         .map(|f| f.payload.len())
         .sum();
+    // Nothing was credited, so the stream retains everything it was ever sent:
+    // what the client had when the carrier died plus what this one writes is the
+    // new window, and the retained bytes are inside it rather than beside it.
     assert_eq!(
-        sent, new_window as usize,
-        "the resumed stream starts with the new carrier's window, not the lost one's {lost_window}"
+        sent + offset as usize,
+        new_window as usize,
+        "the stream's total is the new carrier's window {new_window}, not the lost one's          {lost_window} plus it (had {offset}, wrote {sent})"
     );
 
     // A single byte of credit releases exactly one byte: the bound is the window
