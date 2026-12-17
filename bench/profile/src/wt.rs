@@ -454,6 +454,24 @@ mod tests {
         }
     }
 
+    /// The incident itself, named: a read that ended after the two bytes
+    /// `kind` and `flags` used to drop the buffer and leave the rest of the
+    /// carrier stream framed against the wrong byte for ever (posthouse#5: the
+    /// carrier then waits on a window that is never replenished).
+    #[test]
+    fn a_read_split_after_the_first_two_header_bytes_waits() {
+        let frame = frame_of(wf::WINDOW, 0, &[0x00, 0x01, 0x00, 0x00]);
+        let mut held = frame[..2].to_vec();
+        let frames = whole_frames(&mut held).expect("half a header is not a fault");
+        assert!(frames.is_empty(), "nothing whole in two bytes");
+        assert_eq!(held, &frame[..2], "the two bytes wait for the rest");
+        // The rest arriving finishes the frame, and nothing behind it is lost.
+        held.extend_from_slice(&frame[2..]);
+        let frames = whole_frames(&mut held).expect("now it parses");
+        assert_eq!(frames, vec![frame]);
+        assert!(held.is_empty());
+    }
+
     /// Bytes that are not a frame are said out loud once a full header is here,
     /// rather than dropped in silence while the stream stops delivering.
     #[test]
