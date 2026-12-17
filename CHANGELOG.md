@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.1.5 — a resumed window that cannot double
+
+**A resumed stream's window opens at `init_stream_window − in_flight`, so a
+stream holds its total window and never a second one behind the spent one.**
+That is what this release is for. Before it, the only thing that moved a
+stream's `consumed` offset was `WINDOW`, so every resume armed a fresh window on
+top of the credit the dead carrier had already spent: at 24 resumes the relay
+retained 25 windows, and the replay buffer grew with the number of network
+failures rather than with data (posthouse#34).
+
+Draft 02 §7.4 settles what those bytes are — retained bytes are in flight, a
+carrier dying does not acknowledge them, and they are charged to the window the
+stream holds on the new carrier exactly as new data is — so `Stream::rebind`
+now charges what the stream still retains against the window it is given:
+
+- a stream arriving with more in flight than the window it would resume into is
+  ended with `RESET`/`INTERNAL` naming the retention limit, on that stream
+  alone; the session, the carrier and every other stream keep serving, and the
+  carrier still answers `PING`. The code is `INTERNAL` and not
+  `FLOW_CONTROL_ERROR` for the reason 0.1.4 gives: this is a retention limit,
+  not a peer fault.
+- `Ledger::in_flight` (`sent − consumed`) is the number the rule bounds, and
+  `RESUMED`'s `sent_offset` is it, so the measurement is on the wire.
+
+Two defects in the same accounting had to be fixed for the bound to be real, and
+neither was reachable before it. The ledger's sent mark could sit permanently
+below what a carrier had actually written (`written()` clamped to `read()`, and
+the forwarding task recorded a chunk after handing it over — replays used to
+repair that by accident); the carrier now records the bytes in the same step that
+queues them. And a retransmission could carry bytes a carrier had queued and
+never written; the replay is now split at the sent mark, below it charged
+already, above it spending the window like new data.
+
+Measured by `tests/resume_retention.rs` at a 32 KiB window over 24 resumes: the
+retained high-water mark went from `[32768, 32768, 65536, … 786432]` to a flat
+`[32768, …]`, and the over-retained stream is absent from `RESUMED` while a
+second stream on the same carrier keeps receiving. The control — a client that
+credits every byte it reads — passes on the pre-fix tree too, which is what shows
+the boundary test is the seam and not a relay that stopped serving.
+
+No wire change: fields, codes and `tests/vectors.json` are untouched.
+
+**This pairs with getwtp/translator 1.11.2, and the two releases are one contract
+change — neither is correct alone.** A client on 1.11.2 against a relay up to
+0.1.4 overruns the client's window by the bytes still unread at the seam and is
+refused `FLOW_CONTROL_ERROR`; a relay on 0.1.5 against a client up to 1.11.1
+deadlocks a client that is behind at the seam.
+
 ## 0.1.4 — a session's retained bytes are capped, and a resume cannot double them
 
 **96 MiB of retained bytes per session, enforced when a resume happens and not

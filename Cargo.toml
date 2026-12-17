@@ -1,6 +1,6 @@
 [package]
 name = "posthouse"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 description = "The production Wayfarer relay: a native server state machine over the wtp wire codec."
 license = "AGPL-3.0-only"
@@ -27,7 +27,7 @@ path = "src/bin/wt_client/main.rs"
 [dependencies]
 # The wire codec, not a second implementation of it. Pinned to the same tag the
 # tree loads as `browser/wtp.wasm`. See README "Dependencies".
-wtp = { git = "https://github.com/getwtp/translator", tag = "v1.10.1" }
+wtp = { git = "https://github.com/getwtp/translator", tag = "v1.11.2" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
 tokio-tungstenite = "0.28"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
