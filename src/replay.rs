@@ -45,6 +45,10 @@ pub struct Ledger {
     buffer: VecDeque<Bytes>,
     fin_recv: bool,
     fin_sent: bool,
+    /// The origin socket ended, whether or not the `FIN` that says so ever left
+    /// this relay. The frame is queued on whichever carrier is bound, and a
+    /// carrier that dies first takes its queue with it (§7.4).
+    origin_end: bool,
     reset: Option<u16>,
 }
 
@@ -122,6 +126,19 @@ impl Ledger {
 
     pub fn relay_fin(&mut self) {
         self.fin_sent = true;
+    }
+
+    /// The origin socket ended. This is the stream's state, recorded before the
+    /// `FIN` is handed to a carrier, so that an end the client never received is
+    /// still known to a resume after the frame and its carrier are gone.
+    pub fn origin_ended(&mut self) {
+        self.origin_end = true;
+    }
+
+    /// §7.4: whether this side owes the client the end of the stream — its `FIN`
+    /// is already out, or the origin ended and no carrier carried it.
+    pub fn owes_fin(&self) -> bool {
+        self.fin_sent || self.origin_end
     }
 
     pub fn reset(&mut self, code: u16) {

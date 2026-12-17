@@ -216,6 +216,13 @@ async fn forward(mut stream: Stream, socket: TcpStream) {
                 break;
             }
             Outcome::Eof => {
+                // §7.4: the end of this stream is its state before it is a
+                // frame. Recorded here rather than when a carrier writes the
+                // `FIN`, so a `FIN` queued on a carrier that dies first is not
+                // the only thing that knew the origin had ended.
+                if stream.resume {
+                    stream.slot.ledger.lock().expect("ledger").origin_ended();
+                }
                 // A `FIN` with no carrier to carry it waits for one: the stream
                 // ended during the gap, and §7.4 delivers that as its end state
                 // rather than as a lost stream.

@@ -17,7 +17,6 @@ use wtp::wire::resume::{self, StreamState};
 
 use super::{Conn, Fatal};
 use crate::codec;
-use crate::replay::FIN_SENT;
 use crate::sched::Item;
 use crate::session::{OpenStream, Rebind};
 
@@ -153,7 +152,14 @@ impl Conn {
         // A half-close the client may have missed is repeated; the client's own
         // `FIN` is already known to the origin socket, so nothing is replayed
         // towards it.
-        if ledger.flags() & FIN_SENT != 0 {
+        //
+        // §7.4: an end is re-derived from the stream's own state, not from what a
+        // carrier happened to write. A `FIN` queued on the carrier that died went
+        // with its scheduler, and the origin socket that ended will never say so
+        // again — so `FIN_SENT` is the wrong question and "the origin ended" is
+        // the right one. It is queued behind the bytes above, so a client that
+        // missed the end gets it after them.
+        if ledger.owes_fin() {
             self.sched.push(entry.stream, Item::Fin);
         }
     }
