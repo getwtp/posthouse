@@ -39,7 +39,7 @@ impl Conn {
             return Err(Fatal::new(PROTOCOL_VIOLATION, "second RESUME"));
         }
         self.resume_seen = true;
-        let entries = resume::decode(payload).map_err(Fatal::from)?;
+        let entries = codec::resume_entries(payload).map_err(Fatal::from)?;
         // §7.1: what the rest of this same message is judged against.
         self.resume_named = Some(entries.iter().map(|entry| entry.stream).collect());
         let session = self.session.clone().expect("attached");

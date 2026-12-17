@@ -1469,8 +1469,8 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "wtp"
-version = "1.9.0"
-source = "git+https://github.com/getwtp/translator?tag=v1.9.0#266c07bf6e753b47ee358c0df0f2ea151276d305"
+version = "1.10.1"
+source = "git+https://github.com/getwtp/translator?tag=v1.10.1#40a62f5f8c4a8c1175dbce370ed7cb8f928c8009"
 
 [[package]]
 name = "wtransport"

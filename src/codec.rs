@@ -166,6 +166,28 @@ pub fn resumed(entries: &[wtp::wire::resume::StreamState]) -> Result<Vec<u8>> {
     handshake(frame::RESUMED, entries)
 }
 
+/// The entries of a peer's `RESUME`, once the count it names has been checked
+/// against the bytes that actually arrived.
+///
+/// The count is the peer's to write and an entry is at least six bytes — three
+/// varints, a flags byte and a `u16` code — so a count past what the payload can
+/// hold is a frame that is not a table at all. It is refused here, before the
+/// decoder reserves anything: a reservation sized by a wire count is an
+/// allocation the peer chose, and a nine-byte frame asked for 68,719,476,720 of
+/// them (posthouse#27). `wtp` bounds the same count since v1.10.1; this check is
+/// the relay's own, so the relay's availability does not depend on a dependency
+/// release and a future regression in the codec is a refusal here instead.
+pub fn resume_entries(payload: &[u8]) -> Result<Vec<wtp::wire::resume::StreamState>> {
+    /// Entry fields in their shortest encodings, plus the flags byte and the code.
+    const MIN_ENTRY: usize = 6;
+    let (count, used) = frame::get_varint(payload)?;
+    let entries_at_most = payload.len().saturating_sub(used) / MIN_ENTRY;
+    if count as usize > entries_at_most {
+        return Err(Error::protocol("resume count exceeds payload"));
+    }
+    wtp::wire::resume::decode(payload)
+}
+
 fn handshake(kind: u8, entries: &[wtp::wire::resume::StreamState]) -> Result<Vec<u8>> {
     let payload = wtp::wire::resume::encode(entries)?;
     let mut out = Vec::new();
