@@ -124,11 +124,13 @@ WebTransport carrier is several byte streams (§3.5.1: one control stream, one
 stream per WTP stream), so `src/wt.rs` does the framing work a carrier needs and
 documents each piece where it does it:
 
-- **Whole frames, per stream.** A read from a QUIC stream can end mid-frame.
-  Handing a partial frame to the state machine beside another stream's bytes
-  misparses both, so each reader reassembles whole frames first. This is exactly
-  what posthouse's own carrier does (`whole_frames`), and what any WT client must
-  do.
+- **Whole frames, per stream.** A read from a QUIC stream can end mid-frame, and
+  handing a partial frame to the state machine beside another stream's bytes
+  misparses both, so each reader reassembles whole frames first and keeps a tail
+  that ends inside a frame header until the rest of it arrives — the rule
+  posthouse's carrier has applied in `whole_frames` since the carrier landed,
+  which posthouse#8 (`26077e8a`) brought to this generator after its own copy had
+  been clearing that tail instead.
 - **The relay's preface before any frame.** The preface is the first bytes of the
   control stream; frames that arrive from another stream first are held until it
   has been fed.
