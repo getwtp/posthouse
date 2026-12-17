@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use posthouse::config::Config;
 use posthouse::route::Route;
 use posthouse::session::{CarrierSlot, Meta, OpenStream, Sessions, StreamCtl, StreamKind};
-use wtp::wire::caps::{Cap, CARRIER, CARRIER_WS};
+use wtp::wire::caps::{Cap, CARRIER, CARRIER_WS, SESSION_RESUME, STREAM_RESUME};
 
 fn caps() -> Vec<Cap> {
     vec![Cap::new(CARRIER, false, &[CARRIER_WS])]
@@ -124,6 +124,64 @@ async fn a_session_told_not_to_keep_state_end_streams_with_their_carrier() {
 
     assert_eq!(session.retained_count(), 0);
     assert_eq!(sessions.len(), 0, "no grace window to wait in");
+}
+
+/// §8.4: a second lost carrier shares the first one's budget instead of starting
+/// a fresh one. Two detaches of two streams each, at a cap of two, must leave two
+/// entries — not two live slots plus two records of the ones the budget took.
+#[tokio::test]
+async fn a_second_lost_carrier_shares_the_first_one_s_budget() {
+    let cfg = Arc::new(Config {
+        retained_streams: 2,
+        ..Config::default()
+    });
+    let sessions = Sessions::new(cfg);
+    let caps = vec![
+        Cap::new(CARRIER, false, &[CARRIER_WS]),
+        Cap::new(SESSION_RESUME, false, &[]),
+        Cap::new(STREAM_RESUME, false, &[]),
+    ];
+    let (tx, _rx) = mpsc::channel(8);
+    let session = sessions
+        .attach(&[], 2, &caps, 1, CarrierSlot::new(tx), ip(), CARRIER_WS)
+        .expect("attach");
+    let mut control = Vec::new();
+    for id in [1u32, 3] {
+        control.push(
+            session
+                .open_stream(1, id, &limits(), StreamKind::Tcp, meta(), route(1))
+                .ok()
+                .expect("stream opens")
+                .ctl,
+        );
+    }
+    sessions.detach(&session, 1);
+    assert_eq!(session.unbound_ids(), vec![1, 3]);
+    assert_eq!(session.retained_count(), 2);
+
+    // A second carrier, the same session, two more streams; losing it adds two
+    // more entries to a table that is already full.
+    let token = session.token().expect("a token to reattach with");
+    let (tx, _rx) = mpsc::channel(8);
+    let again = sessions
+        .attach(&token, 2, &caps, 3, CarrierSlot::new(tx), ip(), CARRIER_WS)
+        .expect("reattach");
+    assert!(Arc::ptr_eq(&session, &again), "the same session");
+    for id in [5u32, 7] {
+        again
+            .open_stream(3, id, &limits(), StreamKind::Tcp, meta(), route(3))
+            .ok()
+            .expect("stream opens");
+    }
+    sessions.detach(&again, 3);
+
+    assert_eq!(
+        again.retained_count(),
+        2,
+        "the budget is the session's, not one per carrier loss"
+    );
+    assert_eq!(again.unbound_ids(), vec![5, 7], "the older streams paid");
+    assert_eq!(sessions.len(), 1);
 }
 
 /// §8.4's byte cap is the windows' ceiling or the relay's number, whichever is

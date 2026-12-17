@@ -371,10 +371,13 @@ impl Session {
         }
         let mut inner = self.inner.lock().expect("session");
         if id <= inner.last_stream_id {
-            return Err(OpenFailure::Fault(Error::new(
+            // §8.5: a used id is that stream's fault, not the carrier's. It is a
+            // refusal so `on_connect` answers `RESET`/`INVALID_STREAM` and the
+            // session survives.
+            return Err(OpenFailure::Refused(
                 code::INVALID_STREAM,
                 "stream id reused",
-            )));
+            ));
         }
         inner.last_stream_id = id;
         let count = inner
@@ -707,17 +710,12 @@ impl Sessions {
                     );
                 }
             }
-            for (id, slot) in session.trim(&mut inner) {
-                inner.retained.insert(
-                    id,
-                    Retained {
-                        kind: slot.kind,
-                        client_fin: slot.recv_fin.load(Ordering::Relaxed),
-                        reset: None,
-                        buffered: 0,
-                    },
-                );
-            }
+            // §8.4: the budget is over the whole retained table, and what it
+            // takes it takes for good — a stream evicted for the budget is absent
+            // from `RESUMED`, so keeping a record of it would be state for a
+            // stream no answer can name, and would count against the very budget
+            // that dropped it.
+            session.trim(&mut inner);
             inner.generation += 1;
             (inner.carriers.is_empty(), inner.generation)
         };

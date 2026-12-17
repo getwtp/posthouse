@@ -233,6 +233,13 @@ impl Conn {
             Ok(opened) => opened,
             Err(OpenFailure::Fault(err)) => return Err(Fatal::from(err)),
             Err(OpenFailure::Refused(code, reason)) => {
+                // §8.5: a `CONNECT` on an id the session has used is that
+                // stream's fault. The stream the id names ends with the refusal,
+                // as it does inside the resume window, so nothing keeps writing
+                // for a stream the client has just declared over.
+                if code == INVALID_STREAM {
+                    session.end_stream(id);
+                }
                 // §6.4: a cap or a rate is `THROTTLED` with a retry hint, so a
                 // client knows an association is worth trying again rather than
                 // that UDP is closed to it.
