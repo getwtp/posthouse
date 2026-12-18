@@ -50,9 +50,13 @@ pub enum StreamCtl {
 /// has.
 #[derive(Debug)]
 pub enum CarrierMsg {
+    /// Bytes a stream has queued for this carrier. The entry carries the stream's
+    /// queue charge with it, so a message this carrier never dispatches — its
+    /// channel dropped with it — gives the room back to the stream task
+    /// (posthouse#39).
     Data {
         id: u32,
-        bytes: Bytes,
+        bytes: crate::sched::Queued,
     },
     Fin {
         id: u32,
@@ -867,6 +871,42 @@ impl Sessions {
             bytes += session.retained_bytes();
         }
         (count, bytes)
+    }
+
+    /// What every live session has reserved against its retention budget: the
+    /// number [`crate::config::SESSION_RETAINED_CAP`] bounds, and the one the
+    /// queue bound is asserted against.
+    pub fn retained_live_total(&self) -> usize {
+        let table = self.table.lock().expect("sessions");
+        table
+            .sessions
+            .values()
+            .map(|session| session.retained_live_bytes())
+            .sum()
+    }
+
+    /// The highest a live session's streams have ever had queued and no carrier
+    /// written, and how much of that was in a carrier's channel.
+    ///
+    /// The first is what [`crate::sched::QUEUE_BYTES`] bounds per stream — the
+    /// queue a fast origin fills when its client never credits — and the second
+    /// is the window between a stream task handing bytes over and a carrier
+    /// dispatching them. A bound enforced at dispatch leaves its memory in the
+    /// second number and nothing in the first (posthouse#39), which is why the
+    /// test that pins the bound reads both. These are sums of per-stream peaks, so
+    /// each is at or above the true peak of the sum.
+    pub fn queued_totals(&self) -> (usize, usize) {
+        let table = self.table.lock().expect("sessions");
+        let mut queued = 0;
+        let mut transit = 0;
+        for session in table.sessions.values() {
+            let inner = session.inner.lock().expect("session");
+            for slot in inner.streams.values() {
+                queued += slot.gate.queued_high();
+                transit += slot.gate.transit_high();
+            }
+        }
+        (queued, transit)
     }
 }
 

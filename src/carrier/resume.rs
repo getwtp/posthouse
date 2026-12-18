@@ -168,15 +168,14 @@ impl Conn {
         for (chunk, end) in ledger.replay_from(entry.recv_offset).unwrap_or_default() {
             let start = end - chunk.len() as u32;
             if end <= sent {
-                self.sched.push(entry.stream, Item::Replay(chunk, end));
+                self.sched.push_held(entry.stream, chunk, Some(end));
             } else if start >= sent {
-                self.sched.push(entry.stream, Item::Data(chunk));
+                self.sched.push_held(entry.stream, chunk, None);
             } else {
                 let cut = (sent - start) as usize;
                 self.sched
-                    .push(entry.stream, Item::Replay(chunk.slice(..cut), sent));
-                self.sched
-                    .push(entry.stream, Item::Data(chunk.slice(cut..)));
+                    .push_held(entry.stream, chunk.slice(..cut), Some(sent));
+                self.sched.push_held(entry.stream, chunk.slice(cut..), None);
             }
         }
         // A half-close the client may have missed is repeated; the client's own

@@ -44,10 +44,12 @@ fn config() -> Config {
 /// `per_write` at a time every `every`, so a stream stays live however many
 /// windows of it the relay is holding. It has to be endless — a stream whose
 /// origin ended during the gap is reported with its end state and is not
-/// resumable at all (§7.4), which is a different case from this one — and it has
-/// to be paced, or a reader outrunning the relay's queue fills the session's
-/// byte cap with bytes no carrier has taken and the stream is evicted for a
-/// kernel-buffer reason instead of a retention one.
+/// resumable at all (§7.4), which is a different case from this one.
+///
+/// The pacing is here for a steady shape, not to keep the session's cap out of
+/// the way: it used to be, and a bound only the pacing held is what posthouse#39
+/// was. These tests also pass with the delay at zero; `tests/queue_bound.rs` is
+/// the one that pins the accounting with a fast origin and no pacing at all.
 async fn endless(seed: u64, per_write: usize, every: Duration) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
     let port = listener.local_addr().expect("origin address").port();
@@ -74,6 +76,32 @@ async fn endless(seed: u64, per_write: usize, every: Duration) -> u16 {
 
 fn sequence(index: u64, seed: u64) -> u8 {
     ((index.wrapping_add(seed).wrapping_mul(7)) % 251) as u8
+}
+
+/// An origin that says its piece once and then only answers: after the burst,
+/// a byte goes back only when one arrives. What a stream from it retains is
+/// therefore what the client has not confirmed, and nothing else.
+///
+/// An origin that keeps producing does not settle: the relay writes as fast as
+/// the credit it holds allows, so a client that confirms as it reads is always
+/// some way behind the sent mark, and how far behind is a property of whichever
+/// stream the rotation was serving next — not of the retention rule.
+async fn burst(seed: u64, once: usize) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind burst");
+    let port = listener.local_addr().expect("burst address").port();
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut reader, mut writer) = socket.into_split();
+                let block: Vec<u8> = (0..once).map(|i| sequence(i as u64, seed)).collect();
+                if writer.write_all(&block).await.is_err() {
+                    return;
+                }
+                let _ = tokio::io::copy(&mut reader, &mut writer).await;
+            });
+        }
+    });
+    port
 }
 
 /// The first `len` bytes that origin writes, so a resumed transfer is compared
@@ -239,6 +267,7 @@ async fn resumes_do_not_raise_the_retained_high_water_mark() {
 #[tokio::test]
 async fn a_stream_retaining_more_than_its_window_is_ended_alone() {
     let port = endless(0, 8192, Duration::from_millis(10)).await;
+    let quiet = burst(9, 65_536).await;
     let relay = start(config()).await;
 
     let mut carrier = Carrier::open(relay.addr).await;
@@ -248,9 +277,11 @@ async fn a_stream_retaining_more_than_its_window_is_ended_alone() {
         .session;
     // Two streams on one carrier: stream 1 is never credited, so it retains a
     // full 256 KiB window; stream 3 is credited as it arrives and retains
-    // almost nothing.
+    // almost nothing. Stream 3's origin says one burst and then waits, so
+    // "almost nothing" is a fact about the client's confirmation and not about
+    // how much of the rotation the other stream was taking.
     carrier.send(&connect(1, port)).await;
-    carrier.send(&connect(3, port)).await;
+    carrier.send(&connect(3, quiet)).await;
     let mut credited: Vec<u8> = Vec::new();
     let mut held = 0usize;
     for _ in 0..12 {
@@ -315,7 +346,10 @@ async fn a_stream_retaining_more_than_its_window_is_ended_alone() {
 
     // The carrier kept serving: the surviving stream continues on it, and a
     // `PING` is still answered on the same carrier.
+    // Credit for the window plus a byte for the origin to send back: the stream
+    // that survived is served on its new carrier, in both directions.
     next.send(&window(3, 65_536)).await;
+    next.send(&support::data(3, &[0x5a; 256])).await;
     let mut more = Vec::new();
     let after = read_crediting(&mut next, 3, &mut more).await;
     assert!(

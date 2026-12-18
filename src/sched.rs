@@ -6,10 +6,13 @@
 //! service per round. A stream that names a live parent is never served while the
 //! parent still has bytes to send.
 //!
-//! Every queue here is bounded. A stream task fills its queue up to
-//! [`QUEUE_ITEMS`] items and then waits for [`Gate`] room, so priority cannot
-//! turn into memory: the most a client that stops reading can cost is its own
-//! queue.
+//! Every queue here is bounded. A stream task charges its bytes against
+//! [`QUEUE_BYTES`] as it hands them over and then waits for [`Gate`] room, so
+//! priority cannot turn into memory: the most a client that stops reading can
+//! cost is its own queue. The charge starts where the bytes leave the stream
+//! task and not where this carrier dispatches them, because between the two
+//! sits a channel of [`crate::config::CARRIER_QUEUE`] messages that can hold an
+//! entire one-stream queue many times over (posthouse#39).
 //!
 //! What this does not do: it never parses the bytes and never puts two streams on
 //! one socket. A pacing group is an accounting unit, not a connection.
@@ -22,13 +25,14 @@ use tokio::sync::Notify;
 use tokio_tungstenite::tungstenite::Bytes;
 use wtp::wire::connect::DEFAULT_WEIGHT;
 
+use crate::config::CHUNK;
 use crate::window::Window;
 
 /// One item for a stream's queue: bytes, or the end of the stream behind them.
 #[derive(Debug)]
 pub enum Item {
     /// Bytes the origin has handed over now, which no carrier has carried yet.
-    Data(Bytes),
+    Data(Queued),
     /// Bytes a carrier already carried and this side still retains: a §7.4
     /// retransmission. They are charged to the stream's window already — the
     /// window it resumed into was opened with them subtracted — so serving them
@@ -37,8 +41,19 @@ pub enum Item {
     /// piece's last byte, which is what tells the ledger how far the sent mark
     /// has really moved: a retransmission of bytes no carrier had carried yet
     /// moves it, one of bytes already counted does not.
-    Replay(Bytes, u32),
+    Replay(Queued, u32),
     Fin,
+}
+
+impl Item {
+    /// A carrier has taken this item out of its channel and into its queue: from
+    /// here the rotation owns it, so it is no longer beyond a carrier's reach.
+    fn arrived(&mut self) {
+        match self {
+            Item::Data(queued) | Item::Replay(queued, _) => queued.arrived(),
+            Item::Fin => {}
+        }
+    }
 }
 
 /// One stream's place in the rotation.
@@ -71,9 +86,13 @@ pub enum Emit {
     Fin(u32),
 }
 
-/// Items one stream's queue may hold. Bounded per stream, so a client that never
-/// reads costs one queue, not the carrier's memory.
-pub const QUEUE_ITEMS: usize = 4;
+/// Bytes one stream's queue may hold. Bounded per stream, so a client that never
+/// reads costs one queue, not the carrier's memory. Four chunks is one stream
+/// receive window ([`crate::config::CHUNK`] × 4 = the default
+/// `init_stream_window`), which is the most a sender may have outstanding for a
+/// stream without credit anyway — a queue larger than the window would be memory
+/// the protocol never asks this relay to hold.
+pub const QUEUE_BYTES: usize = 4 * CHUNK;
 
 /// Bytes of service one unit of `weight` earns per round. Small enough that a
 /// round over many streams stays near the carrier's burst window, large enough
@@ -83,7 +102,23 @@ pub const QUANTUM: u32 = 1024;
 /// A stream's queue bound, with a waker for the stream task that filled it.
 #[derive(Debug, Default)]
 pub struct Gate {
+    /// Bytes this stream has queued that no carrier has written yet.
     queued: AtomicUsize,
+    /// The high-water mark of [`Gate::queued`] over this stream's life.
+    queued_high: AtomicUsize,
+    /// Of those, the bytes a carrier has been handed and has not yet dispatched
+    /// into its rotation — the window between the stream task letting go and the
+    /// carrier's message loop looking. Nothing enforces anything on this number;
+    /// it is the number a bound enforced at dispatch would have let grow, and the
+    /// tests that pin the bound read it to show the window is accounted for.
+    transit: AtomicUsize,
+    /// The high-water mark of [`Gate::transit`].
+    ///
+    /// A high-water mark rather than a reading, because the window is a race: the
+    /// channel is drained within microseconds of a message arriving, so sampling
+    /// it from outside shows zero on a relay that is leaking megabytes through it.
+    /// What a bound at dispatch let through is the peak and not any sample.
+    transit_high: AtomicUsize,
     notify: Notify,
 }
 
@@ -92,14 +127,31 @@ impl Gate {
         Arc::new(Self::default())
     }
 
+    /// Bytes this stream has queued and no carrier has written.
     pub fn queued(&self) -> usize {
         self.queued.load(Ordering::Relaxed)
     }
 
-    /// Waits until the queue has room for one more item.
-    pub async fn room(&self) {
+    /// The most this stream ever had queued at once.
+    pub fn queued_high(&self) -> usize {
+        self.queued_high.load(Ordering::Relaxed)
+    }
+
+    /// Of [`Gate::queued`], the bytes still in a carrier's channel.
+    pub fn transit(&self) -> usize {
+        self.transit.load(Ordering::Relaxed)
+    }
+
+    /// The most this stream ever had in a carrier's channel at once.
+    pub fn transit_high(&self) -> usize {
+        self.transit_high.load(Ordering::Relaxed)
+    }
+
+    /// Waits until this stream may hand `bytes` more over: the bound is on what
+    /// it has queued, wherever along the path those bytes are.
+    pub async fn room(&self, bytes: usize) {
         loop {
-            if self.queued() < QUEUE_ITEMS {
+            if self.queued() + bytes <= QUEUE_BYTES {
                 return;
             }
             let notified = self.notify.notified();
@@ -107,20 +159,122 @@ impl Gate {
             // Register before re-checking, or a drain that lands between the two
             // is lost and the producer parks for good.
             notified.as_mut().enable();
-            if self.queued() < QUEUE_ITEMS {
+            if self.queued() + bytes <= QUEUE_BYTES {
                 return;
             }
             notified.await;
         }
     }
 
-    fn filled(&self) {
-        self.queued.fetch_add(1, Ordering::Relaxed);
+    /// Takes the room [`Gate::room`] waited for, for bytes a carrier is about to
+    /// be handed. From here the bytes are charged until a carrier writes them or
+    /// something drops them, whichever comes first.
+    pub fn take(self: &Arc<Self>, bytes: Bytes) -> Queued {
+        let mut queued = self.held(bytes);
+        queued.transit = true;
+        let now = self.transit.fetch_add(queued.charged, Ordering::Relaxed) + queued.charged;
+        self.transit_high.fetch_max(now, Ordering::Relaxed);
+        queued
     }
 
-    fn drained(&self) {
-        self.queued.fetch_sub(1, Ordering::Relaxed);
+    /// An entry for bytes this side is queueing rather than handing to a carrier:
+    /// a resume replaying what it already retains. Charged the same way, so one
+    /// bound covers everything the stream has queued.
+    fn held(self: &Arc<Self>, bytes: Bytes) -> Queued {
+        let charged = bytes.len();
+        let now = self.queued.fetch_add(charged, Ordering::Relaxed) + charged;
+        self.queued_high.fetch_max(now, Ordering::Relaxed);
+        Queued {
+            bytes,
+            gate: Arc::clone(self),
+            charged,
+            transit: false,
+        }
+    }
+
+    fn released(&self, bytes: usize) {
+        // Saturating, not wrapping: a release without a charge would otherwise
+        // leave the counter near `usize::MAX` and park this stream for good,
+        // which is a worse failure than a bound that reads low.
+        let _ = self
+            .queued
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
+                Some(queued.saturating_sub(bytes))
+            });
         self.notify.notify_waiters();
+    }
+
+    fn arrived(&self, bytes: usize) {
+        let _ = self
+            .transit
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |transit| {
+                Some(transit.saturating_sub(bytes))
+            });
+    }
+}
+
+/// Bytes a stream has queued that no carrier has written yet, holding its share
+/// of [`QUEUE_BYTES`] until it goes away.
+///
+/// The charge is a guard rather than a pair of calls on purpose. Bytes can stop
+/// travelling at four points — written by a carrier, dropped with its stream,
+/// dropped with a carrier's closed channel, dropped by a carrier that outlived a
+/// rotation entry — and a bound whose release has to be remembered at every one
+/// of them is a bound that leaks a charge the first time a path is added and
+/// parks a producer for good. Whichever path drops the entry gives the room back.
+#[derive(Debug)]
+pub struct Queued {
+    bytes: Bytes,
+    gate: Arc<Gate>,
+    /// What this entry holds against the bound; `bytes.len()` until a partial
+    /// write splits it.
+    charged: usize,
+    /// In a carrier's channel and not yet in its rotation.
+    transit: bool,
+}
+
+impl Queued {
+    pub fn bytes(&self) -> &Bytes {
+        &self.bytes
+    }
+
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// The carrier has it: what is left of it is in a queue the rotation reads.
+    fn arrived(&mut self) {
+        if self.transit {
+            self.transit = false;
+            self.gate.arrived(self.charged);
+        }
+    }
+
+    /// Splits the first `at` bytes off. The piece leaves the queue — and gives
+    /// its share back as it drops — while the rest keeps its place and what is
+    /// left of the charge.
+    fn split(mut self, at: usize) -> (Bytes, Queued) {
+        let piece = self.bytes.slice(..at);
+        let rest = Queued {
+            bytes: self.bytes.slice(at..),
+            gate: Arc::clone(&self.gate),
+            charged: self.charged - at,
+            transit: false,
+        };
+        self.charged = at;
+        self.transit = false;
+        (piece, rest)
+    }
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        self.gate.arrived(self.charged);
+        self.gate.released(self.charged);
     }
 }
 
@@ -170,13 +324,14 @@ impl Scheduler {
         }
     }
 
-    /// Queues one item for a stream; `false` when the stream is not open.
-    pub fn push(&mut self, id: u32, item: Item) -> bool {
+    /// Queues one item for a stream; `false` when the stream is not open, in
+    /// which case the item — and the queue room it holds — is dropped with it.
+    pub fn push(&mut self, id: u32, mut item: Item) -> bool {
         let Some(stream) = self.streams.get_mut(&id) else {
             return false;
         };
+        item.arrived();
         stream.queue.push_back(item);
-        stream.gate.filled();
         let dest_key = stream.dest.clone();
         if let Some(dest) = self.dests.get_mut(&dest_key) {
             if !dest.streams.contains(&id) {
@@ -184,6 +339,21 @@ impl Scheduler {
             }
         }
         true
+    }
+
+    /// Queues bytes this carrier already holds bytes of: a resume replaying what
+    /// the session retained, which has no stream task handing it over and waiting
+    /// for room. Charged to the same bound — a resume that could put more in the
+    /// queue than a producer could would be the same hole through another door.
+    pub fn push_held(&mut self, id: u32, bytes: Bytes, end: Option<u32>) -> bool {
+        let Some(stream) = self.streams.get(&id) else {
+            return false;
+        };
+        let queued = stream.gate.held(bytes);
+        match end {
+            Some(end) => self.push(id, Item::Replay(queued, end)),
+            None => self.push(id, Item::Data(queued)),
+        }
     }
 
     /// Grants credit to a stream the session has already forgotten: a stream
@@ -236,9 +406,6 @@ impl Scheduler {
         let Some(stream) = self.streams.remove(&id) else {
             return;
         };
-        for _ in 0..stream.queue.len() {
-            stream.gate.drained();
-        }
         if let Some(dest) = self.dests.get_mut(&stream.dest) {
             dest.streams.retain(|other| *other != id);
             if dest.cursor >= dest.streams.len() {
@@ -394,19 +561,19 @@ impl Scheduler {
             return None;
         }
         stream.deficit -= i64::from(taken);
-        let (chunk, end) = match stream.queue.pop_front() {
-            Some(Item::Data(chunk)) => (chunk, None),
-            Some(Item::Replay(chunk, end)) => (chunk, Some(end)),
+        let (queued, end) = match stream.queue.pop_front() {
+            Some(Item::Data(queued)) => (queued, None),
+            Some(Item::Replay(queued, end)) => (queued, Some(end)),
             _ => return None,
         };
-        let (piece, end) = if taken as usize >= chunk.len() {
-            // The whole item left the queue: one less thing the producer waits on.
-            stream.gate.drained();
-            (chunk, end)
+        let (piece, end) = if taken as usize >= queued.len() {
+            // The whole item left the queue: the entry drops as this returns, so
+            // the producer it was charged for is woken once the carrier has it.
+            let piece = queued.bytes().clone();
+            (piece, end)
         } else {
-            let piece = chunk.slice(..taken as usize);
-            let rest = chunk.slice(taken as usize..);
-            let cut = (chunk.len() - taken as usize) as u32;
+            let (piece, rest) = queued.split(taken as usize);
+            let cut = (rest.len()) as u32;
             stream.queue.push_front(match end {
                 Some(end) => Item::Replay(rest, end),
                 None => Item::Data(rest),
@@ -430,7 +597,6 @@ impl Scheduler {
             .map(|s| s.id)?;
         let stream = self.streams.get_mut(&id)?;
         stream.queue.pop_front();
-        stream.gate.drained();
         Some(id)
     }
 
@@ -480,7 +646,7 @@ mod tests {
     }
 
     fn push(sched: &mut Scheduler, id: u32, len: usize) {
-        sched.push(id, Item::Data(Bytes::from(vec![7u8; len])));
+        assert!(sched.push_held(id, Bytes::from(vec![7u8; len]), None));
     }
 
     /// A carrier with one channel for every stream always has somewhere to put
@@ -636,6 +802,51 @@ mod tests {
         assert!(!sched.is_open(1), "a released stream takes no more credit");
     }
 
+    /// The queue bound is a bound on what a stream has queued, charged as the
+    /// bytes leave the stream task: the producer parks with a full queue even
+    /// though no carrier has taken any of it (posthouse#39).
+    #[tokio::test]
+    async fn a_full_queue_stops_the_stream_task() {
+        let gate = Gate::new();
+        let mut charged = Vec::new();
+        for _ in 0..QUEUE_BYTES / CHUNK {
+            charged.push(gate.take(Bytes::from(vec![7u8; CHUNK])));
+        }
+        assert_eq!(gate.queued(), QUEUE_BYTES);
+        let waiter = {
+            let gate = gate.clone();
+            tokio::spawn(async move { gate.room(CHUNK).await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "a full queue parks the producer");
+        charged.pop();
+        tokio::time::timeout(std::time::Duration::from_millis(200), waiter)
+            .await
+            .expect("the producer is let back in")
+            .expect("join");
+    }
+
+    /// A charge that is queued and never served gives the room back: the bytes
+    /// whose carrier went away must not leave the stream task parked on a queue
+    /// nobody will ever read.
+    #[tokio::test]
+    async fn a_charge_that_is_dropped_undispatched_returns_its_room() {
+        let gate = Gate::new();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(gate.take(Bytes::from(vec![7u8; CHUNK]))).await.ok();
+        assert_eq!(gate.transit(), CHUNK, "the channel holds it, not a carrier");
+        drop(rx);
+        assert_eq!(
+            gate.queued(),
+            0,
+            "a channel dropped with its carrier frees it"
+        );
+        assert_eq!(gate.transit(), 0);
+        tokio::time::timeout(std::time::Duration::from_millis(200), gate.room(CHUNK))
+            .await
+            .expect("the stream task can hand over again");
+    }
+
     /// §7.5: a stream that outlives its carrier must not be left parked on a
     /// queue the dead carrier will never drain.
     #[tokio::test]
@@ -650,39 +861,22 @@ mod tests {
             Arc::new(Window::new(1 << 16)),
             gate.clone(),
         );
-        for _ in 0..QUEUE_ITEMS {
-            assert!(sched.push(1, Item::Data(Bytes::from_static(b"x"))));
+        for _ in 0..QUEUE_BYTES / CHUNK {
+            assert!(sched.push(1, Item::Data(gate.take(Bytes::from(vec![7u8; CHUNK])))));
         }
+        assert_eq!(gate.queued(), QUEUE_BYTES);
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(20), gate.room())
+            tokio::time::timeout(std::time::Duration::from_millis(20), gate.room(CHUNK))
                 .await
                 .is_err(),
             "the producer is parked while the queue is full"
         );
         sched.discard();
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(200), gate.room())
+            tokio::time::timeout(std::time::Duration::from_millis(200), gate.room(CHUNK))
                 .await
                 .is_ok(),
             "the stream can carry on after its carrier is gone"
         );
-    }
-
-    /// A queue is bounded: the producer parks rather than growing it.
-    #[tokio::test]
-    async fn a_full_queue_stops_the_stream_task() {
-        let gate = Gate::new();
-        for _ in 0..QUEUE_ITEMS {
-            gate.filled();
-        }
-        assert_eq!(gate.queued(), QUEUE_ITEMS);
-        let waiter = {
-            let gate = gate.clone();
-            tokio::spawn(async move { gate.room().await })
-        };
-        tokio::task::yield_now().await;
-        assert!(!waiter.is_finished(), "a full queue parks the producer");
-        gate.drained();
-        waiter.await.expect("join");
     }
 }

@@ -445,7 +445,8 @@ impl Conn {
                 // can be written that a resume could not be told about. A session
                 // without stream resumption keeps nothing.
                 if self.stream_resume {
-                    self.ledgers.with(id, |ledger| ledger.hold(bytes.clone()));
+                    self.ledgers
+                        .with(id, |ledger| ledger.hold(bytes.bytes().clone()));
                 }
                 self.sched.push(id, Item::Data(bytes));
             }
@@ -623,6 +624,24 @@ impl Conn {
     }
 
     async fn close(&mut self) {
+        // §7.4: bytes a stream handed this carrier and this carrier never
+        // dispatched are still that stream's bytes. They cannot be delivered —
+        // the channel goes with the carrier — but they are what a resume has to
+        // replay, and a resume that replayed only what was dispatched would skip
+        // them and hand the client the wrong offset. They leave the channel in
+        // the order the stream task read them, which is the order the buffer
+        // holds them in.
+        while let Ok(message) = self.rx.try_recv() {
+            if let CarrierMsg::Data { id, bytes } = message {
+                if self.stream_resume {
+                    self.ledgers.with(id, |ledger| {
+                        if ledger.reset_code().is_none() {
+                            ledger.hold(bytes.bytes().clone());
+                        }
+                    });
+                }
+            }
+        }
         // Nothing this carrier was holding will ever be written, so the streams
         // still queued here get their room back before anyone waits on it again.
         self.sched.discard();
