@@ -142,6 +142,10 @@ pub struct Config {
     /// Which policy values the operator configured, so the card can publish a
     /// default as a default rather than as a decision.
     pub sources: crate::policy::Sources,
+    /// TEMPORARY, for the section-0 outside proof: one stderr line per accepted
+    /// carrier naming the peer, the headers and the address this relay derived.
+    /// No content, no path, no payload; off unless asked.
+    pub debug_headers: bool,
 }
 
 impl Default for Config {
@@ -202,6 +206,7 @@ impl Default for Config {
             udp_retry_after: 1,
             declaration: crate::policy::Declaration::default(),
             log_destinations: true,
+            debug_headers: false,
             sources: crate::policy::Sources::default(),
         }
     }

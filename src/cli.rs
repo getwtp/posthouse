@@ -248,6 +248,11 @@ const FLAGS: &[Flag] = &[
         help: "operator, abuse address and log retention for the card",
     },
     Flag {
+        name: "debug-headers",
+        kind: Kind::Bool,
+        help: "TEMPORARY: print the peer, the headers and the derived client per carrier",
+    },
+    Flag {
         name: "log-destinations",
         kind: Kind::Switch,
         help: "one line per refused destination (default on)",

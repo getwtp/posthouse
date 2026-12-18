@@ -227,6 +227,38 @@ fn on_upgrade(
     if matches!(address, ClientAddress::Fallback(_)) {
         shared.note_fallback(peer);
     }
+    if shared.cfg.debug_headers {
+        // TEMPORARY, for the section-0 outside proof only: name the peer and the
+        // headers, then the address derived from them. Header values are capped
+        // so one peer cannot make one log line into a page.
+        let mut headers = String::new();
+        for (name, value) in req.headers() {
+            headers.push_str(&format!(
+                "{}: {}, ",
+                name,
+                value.to_str().unwrap_or("<not text>")
+            ));
+            if headers.len() > 512 {
+                headers.push_str("...");
+                break;
+            }
+        }
+        let by = match address {
+            ClientAddress::Forwarded(_) => "forwarded",
+            ClientAddress::Fallback(_) => "fallback",
+            ClientAddress::Peer(_) => "peer",
+        };
+        eprintln!(
+            "posthouse debug-headers peer={peer} client={} by={by} header={} headers=[{}]",
+            address.ip(),
+            if address.forwarded() {
+                client::FORWARDED
+            } else {
+                "-"
+            },
+            headers.trim_end_matches(", "),
+        );
+    }
     *identity.lock().expect("client address") = Some(address);
     response.headers_mut().insert(
         "sec-websocket-protocol",

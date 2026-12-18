@@ -226,6 +226,7 @@ fn main() {
     let declared_logging = cfg.declaration.logging.destinations;
     let log_flag = opts.switch("log-destinations");
     cfg.log_destinations = log_flag.unwrap_or_else(|| declared_logging.unwrap_or(true));
+    cfg.debug_headers = opts.present("debug-headers");
     cfg.sources.logging_destinations = log_flag.is_some() || declared_logging.is_some();
 
     let mut builder = tokio::runtime::Builder::new_multi_thread();
