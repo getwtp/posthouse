@@ -46,6 +46,12 @@ pub struct Config {
     /// Whether destinations inside private, loopback or link-local ranges may
     /// be dialled. Off in production; on for a local test harness.
     pub allow_private: bool,
+    /// Peers whose forwarded client address this relay believes. Empty — the
+    /// default — means none, and the TCP peer is the client exactly as before
+    /// (§0 of the accounts design). A peer outside this list is the client and
+    /// its headers are not read at all: a header a client can set is a header a
+    /// client can choose its own limits with.
+    pub trusted_proxies: Vec<crate::client::Net>,
     /// Streams one carrier may hold at once (the `HELLO` value this relay sends).
     pub max_streams: u32,
     /// Per-stream credit this relay grants, in bytes.
@@ -144,6 +150,7 @@ impl Default for Config {
             allow_ports: Some(vec![443, 80]),
             hosts: HostPolicy::default(),
             allow_private: false,
+            trusted_proxies: Vec::new(),
             max_streams: 256,
             init_stream_window: 262_144,
             init_session_window: 8_388_608,

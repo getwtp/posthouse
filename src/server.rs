@@ -20,6 +20,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::carrier::link::{Link, WsLink};
 use crate::carrier::{CarrierChannel, Conn};
+use crate::client::{self, ClientAddress};
 use crate::config::{Config, CARRIER_QUEUE};
 use crate::pool::Pool;
 use crate::session::{CarrierSlot, Sessions};
@@ -29,6 +30,10 @@ pub struct Shared {
     pub sessions: Arc<Sessions>,
     carriers: Mutex<HashMap<IpAddr, usize>>,
     next_carrier: AtomicU64,
+    /// Trusted peers whose forwarded chain named no client, counted and logged
+    /// one line at a time: a deployment that falls back on every carrier
+    /// believes it has per-client identity and does not.
+    proxy_fallbacks: AtomicU64,
 }
 
 impl Shared {
@@ -40,6 +45,7 @@ impl Shared {
             sessions,
             carriers: Mutex::new(HashMap::new()),
             next_carrier: AtomicU64::new(1),
+            proxy_fallbacks: AtomicU64::new(0),
         })
     }
 
@@ -51,6 +57,11 @@ impl Shared {
     /// Takes one carrier slot for `ip`, or `None` when that address already
     /// holds its cap. The [`Permit`] gives the slot back as it drops, whichever
     /// way the carrier ended.
+    ///
+    /// `ip` here is the peer the socket came from, before the handshake has said
+    /// who the client is: the cap is applied where a socket is accepted, and §0
+    /// changes the identity a session is bound to, not when a carrier is
+    /// admitted. Behind a proxy that means this cap still counts the proxy.
     pub fn admit(self: &Arc<Self>, ip: IpAddr) -> Option<Permit> {
         let mut carriers = self.carriers.lock().expect("carriers");
         let count = carriers.entry(ip).or_insert(0);
@@ -62,6 +73,20 @@ impl Shared {
             shared: Arc::clone(self),
             ip,
         })
+    }
+
+    /// How many carriers were attributed to their peer because a trusted proxy
+    /// forwarded no address this relay could read (§0: counted, not guessed).
+    pub fn proxy_fallbacks(&self) -> u64 {
+        self.proxy_fallbacks.load(Ordering::Relaxed)
+    }
+
+    fn note_fallback(&self, peer: IpAddr) {
+        let seen = self.proxy_fallbacks.fetch_add(1, Ordering::Relaxed) + 1;
+        eprintln!(
+            "posthouse: trusted proxy {peer} forwarded no address this relay can read; \
+             attributing the carrier to the peer (fallbacks={seen})"
+        );
     }
 
     fn released(&self, ip: IpAddr) {
@@ -102,7 +127,7 @@ pub async fn serve_ws(shared: Arc<Shared>, listener: TcpListener) {
     }
 }
 
-async fn handle_ws(shared: Arc<Shared>, socket: TcpStream, ip: IpAddr, permit: Permit) {
+async fn handle_ws(shared: Arc<Shared>, socket: TcpStream, peer: IpAddr, permit: Permit) {
     let _permit = permit;
     // The Node reference's `ws` server sets `TCP_NODELAY` on every socket it
     // accepts, and this relay's control frames are small enough for Nagle to
@@ -118,11 +143,24 @@ async fn handle_ws(shared: Arc<Shared>, socket: TcpStream, ip: IpAddr, permit: P
     let config = WebSocketConfig::default()
         .max_message_size(Some(shared.cfg.ws_message_limit()))
         .max_frame_size(Some(shared.cfg.ws_message_limit()));
+    // §0: the identity is settled by the handshake, because that is the first
+    // place a proxy's forwarded address exists. Until then the peer is the
+    // client, and the peer it stays unless this deployment named it as a proxy.
+    let identity: Arc<Mutex<Option<ClientAddress>>> = Arc::new(Mutex::new(None));
+    let upgrade = {
+        let shared = Arc::clone(&shared);
+        let identity = Arc::clone(&identity);
+        move |req: &Request, response: Response| on_upgrade(req, response, peer, &shared, &identity)
+    };
     let Ok(ws) =
-        tokio_tungstenite::accept_hdr_async_with_config(socket, on_upgrade, Some(config)).await
+        tokio_tungstenite::accept_hdr_async_with_config(socket, upgrade, Some(config)).await
     else {
         return;
     };
+    let ip = identity
+        .lock()
+        .expect("client address")
+        .map_or(peer, ClientAddress::ip);
     run_carrier(shared, ip, Link::Ws(WsLink::new(ws))).await;
 }
 
@@ -155,7 +193,13 @@ pub async fn run_carrier(shared: Arc<Shared>, ip: IpAddr, link: Link) {
 /// The subprotocol the WTP WebSocket carrier speaks (draft 02 §3.5.1).
 const SUBPROTOCOL: &str = "wayfarer-transport";
 
-fn on_upgrade(req: &Request, mut response: Response) -> Result<Response, ErrorResponse> {
+fn on_upgrade(
+    req: &Request,
+    mut response: Response,
+    peer: IpAddr,
+    shared: &Shared,
+    identity: &Mutex<Option<ClientAddress>>,
+) -> Result<Response, ErrorResponse> {
     let offered = req
         .headers()
         .get("sec-websocket-protocol")
@@ -167,6 +211,23 @@ fn on_upgrade(req: &Request, mut response: Response) -> Result<Response, ErrorRe
         *refusal.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::BAD_REQUEST;
         return Err(refusal);
     }
+    // §0: who this carrier's session will be bound to. The forwarded chain is
+    // read only when the peer is a trusted proxy, and a value that is not text is
+    // malformed rather than absent; client::resolve decides both.
+    let mut values = Vec::new();
+    let mut readable = true;
+    for value in req.headers().get_all(client::FORWARDED) {
+        match value.to_str() {
+            Ok(text) => values.push(text),
+            Err(_) => readable = false,
+        }
+    }
+    let forwarded = if readable { Some(&values[..]) } else { None };
+    let address = client::resolve(peer, forwarded, &shared.cfg.trusted_proxies);
+    if matches!(address, ClientAddress::Fallback(_)) {
+        shared.note_fallback(peer);
+    }
+    *identity.lock().expect("client address") = Some(address);
     response.headers_mut().insert(
         "sec-websocket-protocol",
         HeaderValue::from_static(SUBPROTOCOL),

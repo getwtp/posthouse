@@ -137,6 +137,10 @@ fn main() {
     if let Some(value) = opts.usize("max-sessions") {
         cfg.max_sessions = value;
     }
+    // §0 of the accounts design (accounts-and-quotas.md):
+    // the peers whose forwarded client address this relay believes. Absent, the
+    // peer is the client, which behind a TLS proxy is one bucket for the world.
+    cfg.trusted_proxies = opts.nets("trusted-proxy");
     // A3's policy knobs, so the gate can drive the bounds instead of trusting
     // them: the UDP port allowlist, the accepted datagram size, the association
     // cap, the rates and the idle timeout.
@@ -181,6 +185,7 @@ fn main() {
         || opts.present("deny-hosts")
         || opts.present("deny-hosts-file");
     cfg.sources.private_ranges = opts.present("allow-private");
+    cfg.sources.trusted_proxies = opts.present("trusted-proxy");
     cfg.sources.connections_per_ip = opts.present("max-conn-per-ip");
     cfg.sources.streams_per_carrier = opts.present("max-streams");
     cfg.sources.session_grace_ms = opts.present("grace-ms");
@@ -346,6 +351,16 @@ fn policy_line(
         }
     };
     let on_off = |value: bool| if value { "on" } else { "off" };
+    let trusted = |list: &[posthouse::client::Net]| {
+        if list.is_empty() {
+            "none".to_string()
+        } else {
+            list.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        }
+    };
     let mut line = String::from("posthouse policy");
     let _ = write!(
         line,
@@ -376,8 +391,9 @@ fn policy_line(
     );
     let _ = write!(
         line,
-        " webtransport={} udp_ports={} max_datagram={} max_udp={} udp_rate={} \
+        " trusted_proxies={} webtransport={} udp_ports={} max_datagram={} max_udp={} udp_rate={} \
          udp_session_rate={} udp_out_rate={} udp_idle_ms={}",
+        trusted(&cfg.trusted_proxies),
         on_off(cfg.webtransport),
         ports(&cfg.udp_ports),
         cfg.max_datagram,

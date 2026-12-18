@@ -1,5 +1,52 @@
 # Changelog
 
+## Unreleased — an identity that is the client, not the proxy
+
+**`session.ip` is now the client's address when the deployment says which peer is
+the proxy.** The relay's only identity is the address a carrier is attributed to:
+a session token is bound to it, and every per-address limit counts it. That
+address was the TCP peer, and the documented deployment puts a TLS-terminating
+proxy in front (`README.md`, "Running a public endpoint") — **measured on the live
+relay on 2026-12-18**: every internet client arrived as `10.60.1.2`, the host's
+Caddy. So the 32-carrier cap was a ceiling on the whole deployment, a token was
+bound to an address shared with every other visitor, and per-address identity
+distinguished nobody. Every quota in the accounts design rests on this.
+
+- `--trusted-proxy <ip|cidr>`, repeatable. The client address is derived **only**
+  when the immediate peer is in that list; a header from any other peer is not
+  read at all, and the peer's own address is used. A negative test proves it: the
+  same header from an untrusted peer changes nothing.
+- The header is `x-forwarded-for`, and the address taken is the rightmost entry
+  that is not itself a trusted hop. `cf-connecting-ip` and `x-real-ip` are never
+  read: on the measured deployment they arrive only as text the client sent,
+  copied through verbatim, so honouring either would let any client choose its own
+  identity and its own quota bucket.
+- A trusted peer whose chain names no client — absent, empty, unparseable, or
+  nothing but trusted hops — **fails closed** to the peer's own address and is
+  counted, one stderr line per occurrence. The count is printed, not inferred: a
+  deployment that falls back on every carrier believes it has per-client identity
+  and does not.
+- An IPv4 peer reported by a dual-stack listener as `::ffff:a.b.c.d` is the IPv4
+  address it carries, so a `/32` trust entry matches the peer it was written for —
+  the one mistake that makes a configured trust list silently empty.
+- The policy card publishes `client_address` beside `private_ranges`: `peer` or
+  `trusted-proxy`, the trusted peers, and the header read. A reader who is told
+  only the caps cannot tell one bucket from many.
+- A trust entry that is not an address, or a prefix longer than the address,
+  stops the relay before it binds, like every other unparseable value.
+- **No wire change, no admission-order change.** The carrier cap is still applied
+  where a socket is accepted, before the handshake, so it still counts the peer;
+  what changes is the identity a session is bound to. A WebTransport carrier is
+  UDP and carries no headers, so its identity is the QUIC peer and the card does
+  not claim otherwise.
+
+`tests/client_address.rs` drives real carriers through a forwarder that adds the
+header the way a proxy does, and asserts on the number of live sessions — a token
+reattaches only from the address its session was created at, so a join is the same
+identity and a second session is a different one. `test/spoof-live.mjs` is the
+outside half: it sends forged `x-forwarded-for` and `cf-connecting-ip` through the
+live deployment and prints what to read on the host. It is not part of CI.
+
 ## Unreleased — a command line that is refused instead of sampled
 
 **A mistyped flag now stops the relay instead of changing it.** `main` read the
