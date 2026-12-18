@@ -184,6 +184,33 @@ fn a_certificate_without_its_key_is_refused() {
     assert_refused(&output, &["--wt-cert", "--wt-key"]);
 }
 
+/// §1 of the accounts design: a key file the relay cannot use is a deployment
+/// that believes it verifies tickets, so it stops before it binds.
+#[test]
+fn a_ticket_key_that_is_not_a_key_stops_the_relay() {
+    let output = run(&["--port=0", "--ticket-key=k1:/nonexistent/ticket.key"]);
+    assert_refused(&output, &["--ticket-key=k1:/nonexistent/ticket.key"]);
+
+    // Short key material is refused too, in the words that say why.
+    let path = std::env::temp_dir().join(format!("posthouse-short-key-{}.key", std::process::id()));
+    std::fs::write(&path, b"short").expect("write key");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+    let output = run(&["--port=0", &format!("--ticket-key=k1:{}", path.display())]);
+    assert_refused(&output, &["--ticket-key=k1", "at least 32 bytes"]);
+
+    // A kid given twice is a rotation an operator has already got wrong.
+    let output = run(&[
+        "--port=0",
+        &format!("--ticket-key=k1:{}", path.display()),
+        &format!("--ticket-key=k1:{}", path.display()),
+    ]);
+    assert_refused(&output, &["--ticket-key=k1", "more than once"]);
+}
+
 #[test]
 fn help_prints_usage_and_exits_zero() {
     for help in ["--help", "-h"] {

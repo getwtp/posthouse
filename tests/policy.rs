@@ -84,6 +84,7 @@ fn assert_schema(card: &Value) {
             "hosts",
             "private_ranges",
             "client_address",
+            "tickets",
             "limits",
             "datagrams",
             "retention",
@@ -151,6 +152,24 @@ fn assert_schema(card: &Value) {
             .as_array()
             .unwrap()
             .is_empty());
+    }
+
+    keys(
+        &card["tickets"],
+        &["verify", "keys", "classes", "source"],
+        "tickets",
+    );
+    let verify = card["tickets"]["verify"].as_str().unwrap();
+    assert!(verify == "on" || verify == "off");
+    assert_source(&card["tickets"], "tickets");
+    if verify == "off" {
+        // §1: a relay with no key reads no ticket, and publishes no class table
+        // it would not enforce.
+        assert_eq!(card["tickets"]["keys"], json!([]));
+        assert!(card["tickets"]["classes"].is_null());
+    } else {
+        assert!(!card["tickets"]["keys"].as_array().unwrap().is_empty());
+        assert!(!card["tickets"]["classes"].as_object().unwrap().is_empty());
     }
 
     keys(
@@ -472,6 +491,53 @@ fn spawn_policy(port: u16, extra: &[&str]) -> Running {
         .spawn()
         .expect("posthouse starts");
     Running(child)
+}
+
+/// §1 of the accounts design: a relay started with a ticket key publishes that it
+/// verifies tickets and what each class's numbers are, over HTTP, from the
+/// binary — a card that reports what the process does rather than what the flag
+/// said.
+#[test]
+fn a_relay_with_a_ticket_key_publishes_what_it_verifies() {
+    let port = free_port();
+    let key = std::env::temp_dir().join(format!(
+        "posthouse-ticket-card-{}-{}.key",
+        std::process::id(),
+        port
+    ));
+    fs::write(&key, b"a card test ticket key, longer than 32 bytes").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let _relay = spawn_policy(port, &[&format!("--ticket-key=k1:{}", key.display())]);
+
+    let card = wait_for_card(port);
+    assert_schema(&card);
+    assert_eq!(card["tickets"]["verify"], "on");
+    assert_eq!(card["tickets"]["keys"], json!(["k1"]));
+    assert_eq!(card["tickets"]["source"], "configured");
+    let class = posthouse::config::quota_class("free").expect("free");
+    assert_eq!(
+        card["tickets"]["classes"]["free"]["carriers_per_account"],
+        json!(class.carriers)
+    );
+    assert_eq!(
+        card["tickets"]["classes"]["free"]["streams_per_carrier"],
+        json!(class.streams)
+    );
+    assert_eq!(
+        card["tickets"]["classes"]["free"]["session_bytes"],
+        json!(class.session_bytes)
+    );
+
+    // Without the flag the same binary says it verifies nothing — the two cards
+    // differ because the process differs, not because the page is written twice.
+    let plain = PolicyCard::build(&Config::default());
+    assert_eq!(plain.json()["tickets"]["verify"], "off");
+    assert!(plain.json()["tickets"]["classes"].is_null());
+    assert!(plain.html().contains("HELLO token field is not read"));
 }
 
 #[test]

@@ -54,6 +54,7 @@ pub struct Sources {
     pub hosts: bool,
     pub private_ranges: bool,
     pub trusted_proxies: bool,
+    pub ticket_keys: bool,
     pub connections_per_ip: bool,
     pub carriers_per_session: bool,
     pub streams_per_carrier: bool,
@@ -200,6 +201,27 @@ fn port_list(ports: &Option<Vec<u16>>, configured: bool, off: bool) -> Value {
     }
 }
 
+/// §1's class table, or `null` where this relay verifies no ticket: the names
+/// are what a ticket carries and the numbers are the relay's, and a table this
+/// binary would not enforce is not published.
+fn class_table(cfg: &Config) -> Value {
+    if cfg.tickets.is_empty() {
+        return Value::Null;
+    }
+    let mut classes = Map::new();
+    for class in crate::config::QUOTA_CLASSES {
+        classes.insert(
+            class.name.to_string(),
+            json!({
+                "carriers_per_account": class.carriers,
+                "streams_per_carrier": class.streams,
+                "session_bytes": class.session_bytes,
+            }),
+        );
+    }
+    Value::Object(classes)
+}
+
 fn card(cfg: &Config) -> Value {
     let sources = &cfg.sources;
     let allow = match cfg.hosts.allow_entries() {
@@ -282,6 +304,16 @@ fn card(cfg: &Config) -> Value {
                 json!(crate::client::FORWARDED)
             },
             "source": source(sources.trusted_proxies),
+        },
+        // §1: what this binary verifies, and the numbers each class name stands
+        // for. `off` is a relay that never reads the token field; a class table
+        // is published only where verification is on, because a table nobody
+        // enforces reads as a promise.
+        "tickets": {
+            "verify": if cfg.tickets.is_empty() { "off" } else { "on" },
+            "keys": json!(cfg.tickets.kids()),
+            "classes": class_table(cfg),
+            "source": source(sources.ticket_keys),
         },
         "limits": {
             "connections_per_ip": number(cfg.max_connections_per_ip as u64, sources.connections_per_ip),
@@ -419,6 +451,32 @@ fn render_html(card: &Value) -> String {
         )
     };
     let logging_on = logging["destinations"]["value"] == "on";
+    let tickets = &card["tickets"];
+    let ticket_value = if tickets["verify"].as_str() == Some("on") {
+        format!(
+            "<b>on</b> — an account ticket signed with {}",
+            names(&tickets["keys"])
+        )
+    } else {
+        "<b>off</b> — the HELLO token field is not read; every session is unauthenticated"
+            .to_string()
+    };
+    let classes = match tickets["classes"].as_object() {
+        None => "not enforced".to_string(),
+        Some(classes) => classes
+            .iter()
+            .map(|(name, numbers)| {
+                format!(
+                    "<b>{}</b>: {} carriers per account, {} streams per carrier, {} bytes per session",
+                    esc(name),
+                    shown(&numbers["carriers_per_account"]),
+                    shown(&numbers["streams_per_carrier"]),
+                    shown(&numbers["session_bytes"]),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("<br>"),
+    };
 
     let mut html = String::new();
     let _ = write!(
@@ -481,6 +539,8 @@ fn render_html(card: &Value) -> String {
         &format!("{} bytes", shown(&limits["session_window_bytes"])),
     ));
     html.push_str(&row("Session byte quota", &session_quota));
+    html.push_str(&row("Account tickets", &ticket_value));
+    html.push_str(&row("Quota classes", &classes));
     html.push_str("</table>\n<h2>Datagrams</h2>\n<table>\n");
     html.push_str(&row("UDP associations", &datagrams));
     html.push_str("</table>\n<h2>What a resume keeps</h2>\n<table>\n");

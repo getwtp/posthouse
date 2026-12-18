@@ -55,7 +55,16 @@ async fn a_lost_carrier_retains_its_streams_up_to_its_budget() {
     let sessions = Sessions::new(cfg);
     let (tx, _rx) = mpsc::channel(8);
     let session = sessions
-        .attach(&[], 2, &caps(), 1, CarrierSlot::new(tx), ip(), CARRIER_WS)
+        .attach(
+            &[],
+            2,
+            &caps(),
+            1,
+            CarrierSlot::new(tx),
+            ip(),
+            CARRIER_WS,
+            None,
+        )
         .expect("attach");
     let mut control = Vec::new();
     for id in [1u32, 3, 5, 7] {
@@ -86,7 +95,16 @@ async fn a_retained_stream_gives_its_socket_back() {
     let sessions = Sessions::new(cfg);
     let (tx, _rx) = mpsc::channel(8);
     let session = sessions
-        .attach(&[], 2, &caps(), 1, CarrierSlot::new(tx), ip(), CARRIER_WS)
+        .attach(
+            &[],
+            2,
+            &caps(),
+            1,
+            CarrierSlot::new(tx),
+            ip(),
+            CARRIER_WS,
+            None,
+        )
         .expect("attach");
     let mut opened = session
         .open_stream(1, 3, &limits(), StreamKind::Tcp, meta(), route(1))
@@ -113,7 +131,16 @@ async fn a_session_told_not_to_keep_state_end_streams_with_their_carrier() {
     let sessions = Sessions::new(cfg);
     let (tx, _rx) = mpsc::channel(8);
     let session = sessions
-        .attach(&[], 2, &caps(), 1, CarrierSlot::new(tx), ip(), CARRIER_WS)
+        .attach(
+            &[],
+            2,
+            &caps(),
+            1,
+            CarrierSlot::new(tx),
+            ip(),
+            CARRIER_WS,
+            None,
+        )
         .expect("attach");
     let _opened = session
         .open_stream(1, 3, &limits(), StreamKind::Tcp, meta(), route(1))
@@ -143,7 +170,16 @@ async fn a_second_lost_carrier_shares_the_first_one_s_budget() {
     ];
     let (tx, _rx) = mpsc::channel(8);
     let session = sessions
-        .attach(&[], 2, &caps, 1, CarrierSlot::new(tx), ip(), CARRIER_WS)
+        .attach(
+            &[],
+            2,
+            &caps,
+            1,
+            CarrierSlot::new(tx),
+            ip(),
+            CARRIER_WS,
+            None,
+        )
         .expect("attach");
     let mut control = Vec::new();
     for id in [1u32, 3] {
@@ -164,7 +200,16 @@ async fn a_second_lost_carrier_shares_the_first_one_s_budget() {
     let token = session.token().expect("a token to reattach with");
     let (tx, _rx) = mpsc::channel(8);
     let again = sessions
-        .attach(&token, 2, &caps, 3, CarrierSlot::new(tx), ip(), CARRIER_WS)
+        .attach(
+            &token,
+            2,
+            &caps,
+            3,
+            CarrierSlot::new(tx),
+            ip(),
+            CARRIER_WS,
+            None,
+        )
         .expect("reattach");
     assert!(Arc::ptr_eq(&session, &again), "the same session");
     for id in [5u32, 7] {

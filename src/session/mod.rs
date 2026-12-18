@@ -230,6 +230,15 @@ pub struct Session {
     pub id: u64,
     pub ip: IpAddr,
     pub cfg: Arc<Config>,
+    /// §1 of the accounts design: who this session belongs to, from the ticket
+    /// its first carrier presented. Fixed for the session's life — the numbers
+    /// it was admitted under cannot change under it — and `None` for a peer that
+    /// presented no ticket, which is today's unauthenticated session.
+    account: Option<crate::ticket::Account>,
+    /// Bytes this session may move inbound before `THROTTLED`: the class's
+    /// number when it has one, the relay's configured quota otherwise. This is
+    /// §3's mandatory wall, owned by the relay rather than by the front.
+    byte_limit: u64,
     inner: Mutex<Inner>,
     /// The bytes every stream of this session may hold for a resume, all of them
     /// together ([`crate::config::SESSION_RETAINED_CAP`]). Shared with every
@@ -294,14 +303,25 @@ pub enum Lookup {
 }
 
 impl Session {
-    fn new(id: u64, ip: IpAddr, version: u16, cfg: Arc<Config>) -> Self {
+    fn new(
+        id: u64,
+        ip: IpAddr,
+        version: u16,
+        cfg: Arc<Config>,
+        account: Option<crate::ticket::Account>,
+    ) -> Self {
         let udp_ingress = Bucket::new(cfg.udp_session_rate, cfg.udp_session_burst);
         let retained = Retention::new(cfg.retained_streams, cfg.retained_byte_cap());
         let budget = Budget::new(cfg.session_retained_cap);
+        let byte_limit = account.as_ref().map_or(cfg.session_byte_limit, |account| {
+            account.class.session_bytes
+        });
         Self {
             id,
             ip,
             cfg,
+            account,
+            byte_limit,
             budget,
             inner: Mutex::new(Inner {
                 token: None,
@@ -327,6 +347,25 @@ impl Session {
 
     pub fn is_closed(&self) -> bool {
         self.inner.lock().expect("session").closed
+    }
+
+    /// The account this session is bound to, if its ticket verified.
+    pub fn account(&self) -> Option<&crate::ticket::Account> {
+        self.account.as_ref()
+    }
+
+    pub fn account_id(&self) -> Option<&str> {
+        self.account.as_ref().map(|account| account.id.as_str())
+    }
+
+    /// Streams one carrier of this session may hold at once: the class's number
+    /// where there is one, the relay's configured ceiling otherwise. A class
+    /// cannot raise the process's ceiling, only lower it.
+    pub fn streams_per_carrier(&self) -> u32 {
+        match &self.account {
+            Some(account) => account.class.streams.min(self.cfg.max_streams),
+            None => self.cfg.max_streams,
+        }
     }
 
     /// §8.2, §3.5, §3.5.1: every refusal here is this carrier's alone — it fails
@@ -605,10 +644,12 @@ impl Session {
     }
 
     /// Counts bytes both ways, and reports a session that has spent its quota.
+    /// The quota is the session's own: a ticket names a class, and the class's
+    /// number travels with the session rather than with the process.
     pub fn add_bytes_in(&self, len: u64) -> bool {
         let mut inner = self.inner.lock().expect("session");
         inner.bytes_in += len;
-        self.cfg.session_byte_limit == 0 || inner.bytes_in <= self.cfg.session_byte_limit
+        self.byte_limit == 0 || inner.bytes_in <= self.byte_limit
     }
 
     pub fn add_bytes_out(&self, len: u64) {
@@ -650,10 +691,45 @@ impl Session {
     }
 }
 
+fn account_cap() -> Error {
+    Error::new(code::THROTTLED, "retry-after=5 account carrier cap reached")
+}
+
+/// Takes one of the account's carrier slots. Called only after the carrier has
+/// joined its session, so a refusal further up leaves the count untouched and
+/// [`Sessions::detach`]'s release is always a release of something taken.
+fn count_carrier(table: &mut Table, account: Option<&crate::ticket::Account>) {
+    if let Some(account) = account {
+        *table
+            .account_carriers
+            .entry(account.id.clone())
+            .or_insert(0) += 1;
+    }
+}
+
+/// Gives one of the account's carrier slots back, removing the account's entry
+/// rather than leaving a zero in a map a long-lived relay fills with them.
+fn release_carrier(table: &mut Table, account: Option<&crate::ticket::Account>) {
+    let Some(account) = account else {
+        return;
+    };
+    if let Some(count) = table.account_carriers.get_mut(&account.id) {
+        *count -= 1;
+        if *count == 0 {
+            table.account_carriers.remove(&account.id);
+        }
+    }
+}
+
 struct Table {
     tokens: HashMap<[u8; 16], Arc<Session>>,
     sessions: HashMap<u64, Arc<Session>>,
     next_id: u64,
+    /// §1: live carriers per account, beside the per-address map in `server` and
+    /// for the same reason — a cap an address cannot express. An account is the
+    /// unit a quota belongs to; on a proxied deployment every visitor shares one
+    /// address, so a count keyed on an address is a count of the internet.
+    account_carriers: HashMap<String, usize>,
 }
 
 /// The live sessions and the token chain that lets a carrier find its own
@@ -673,6 +749,7 @@ impl Sessions {
                 tokens: HashMap::new(),
                 sessions: HashMap::new(),
                 next_id: 1,
+                account_carriers: HashMap::new(),
             }),
         })
     }
@@ -691,6 +768,7 @@ impl Sessions {
         slot: CarrierSlot,
         ip: IpAddr,
         kind: u8,
+        account: Option<crate::ticket::Account>,
     ) -> Result<Arc<Session>, Error> {
         let mut table = self.table.lock().expect("sessions");
         let existing = if version >= VERSION_V2 && token.len() == 16 {
@@ -699,12 +777,33 @@ impl Sessions {
         } else {
             None
         };
+        // §1: the account a carrier presents, as a pair, because a class is part
+        // of the binding — a session admitted under one class's numbers is not
+        // another class's session.
+        let presented = account
+            .as_ref()
+            .map(|account| (account.id.as_str(), account.class.name));
         match existing {
             // §13: a token is bound to the identity, and the only identity a
             // tokenless relay has is the address the session was authenticated
             // from. A token presented from somewhere else is not that session's.
-            Some(session) if !session.is_closed() && session.ip == ip => {
+            // With accounts, the ticket is the rest of the identity: a carrier
+            // that presents a different account, or none where the session has
+            // one, starts a session of its own rather than joining this one —
+            // the token moves a session forward, it does not change who it is.
+            Some(session)
+                if !session.is_closed()
+                    && session.ip == ip
+                    && session
+                        .account()
+                        .map(|account| (account.id.as_str(), account.class.name))
+                        == presented =>
+            {
+                if !self.account_has_room(&table, session.account()) {
+                    return Err(account_cap());
+                }
                 session.join(carrier, slot, version, caps, kind)?;
+                count_carrier(&mut table, session.account());
                 self.rotate(&mut table, &session);
                 Ok(session)
             }
@@ -717,8 +816,12 @@ impl Sessions {
                 }
                 let id = table.next_id;
                 table.next_id += 1;
-                let session = Arc::new(Session::new(id, ip, version, self.cfg.clone()));
+                let session = Arc::new(Session::new(id, ip, version, self.cfg.clone(), account));
+                if !self.account_has_room(&table, session.account()) {
+                    return Err(account_cap());
+                }
                 session.join(carrier, slot, version, caps, kind)?;
+                count_carrier(&mut table, session.account());
                 table.sessions.insert(id, session.clone());
                 // §3.5.2: a token is only issued where `session-resume` is
                 // advertised — a chain that buys nothing is a chain the client
@@ -729,6 +832,27 @@ impl Sessions {
                 Ok(session)
             }
         }
+    }
+
+    /// §1, §3: whether the account has a carrier slot left under its class's
+    /// number. Per account rather than per address: the account is what a ticket
+    /// proves and what a quota belongs to, and on a proxied deployment every
+    /// visitor shares one address.
+    ///
+    /// A refusal ends this carrier's handshake and nothing else — the client
+    /// keeps its ticket and can retry — so it is a `THROTTLED` with a retry
+    /// hint, not the fresh session a bad ticket gets. That difference is not an
+    /// oracle: whoever is refused already holds a valid ticket for the account.
+    fn account_has_room(&self, table: &Table, account: Option<&crate::ticket::Account>) -> bool {
+        let Some(account) = account else {
+            return true;
+        };
+        table
+            .account_carriers
+            .get(&account.id)
+            .copied()
+            .unwrap_or(0)
+            < account.class.carriers
     }
 
     /// §8.4: every `HELLO` response issues a fresh token and invalidates the one
@@ -810,6 +934,13 @@ impl Sessions {
             inner.generation += 1;
             (inner.carriers.is_empty(), inner.generation)
         };
+        // §1: the carrier that just left gives its account's slot back. The
+        // session's binding never changes, so the account released is the one
+        // the carrier was counted against.
+        if session.account().is_some() {
+            let mut table = self.table.lock().expect("sessions");
+            release_carrier(&mut table, session.account());
+        }
         if !empty || session.is_closed() {
             return;
         }
@@ -853,6 +984,19 @@ impl Sessions {
 
     pub fn len(&self) -> usize {
         self.table.lock().expect("sessions").sessions.len()
+    }
+
+    /// Live carriers one account holds on this relay: §1's counter, published
+    /// here so a gate can see that the cap is per account and that a carrier
+    /// leaving gives its slot back.
+    pub fn account_carriers(&self, account_id: &str) -> usize {
+        self.table
+            .lock()
+            .expect("sessions")
+            .account_carriers
+            .get(account_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn is_empty(&self) -> bool {
