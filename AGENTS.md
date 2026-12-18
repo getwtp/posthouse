@@ -39,6 +39,9 @@ node test/interop.mjs            # Rust↔Node, both directions
 node test/webtransport.mjs       # A2's gate: transfer, refusals, a stalled stream under loss
 node test/datagram.mjs           # A3's gate: echo, loss and reorder, oversize, flood caps
 node test/soak.mjs               # 1 GiB byte-identical, 100 streams, churn
+node test/spoof-live.mjs         # §0 outside proof: a forged forwarded header
+                                 # through a live deployment, read on the host.
+                                 # Not CI: it needs a deployment and its journal.
 node bench/coupling-wt.mjs       # carrier coupling on the WebTransport carrier
 ```
 

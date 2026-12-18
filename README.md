@@ -282,10 +282,11 @@ label boundary, case folded, one trailing dot, `*.example.com` for subdomains
 only, deny wins, and an empty allowlist meaning today's relay. It is judged at
 `CONNECT`, on the name as asked and before anything is resolved, so an `ip`
 option cannot carry a stream to a name the policy refused. `test/interop.mjs`
-sends the same three `CONNECT`s to both relays and requires the same answer from
-each, which is what keeps the two implementations from drifting — a cell that
-runs from the wayfarer pin that carries the policy and says so out loud, rather
-than passing quietly, until a pin predates it.
+holds the cell that asks both relays the same three `CONNECT`s and compares their
+answers, but it does not run against the pinned reference relay: that release
+predates §13, so the cell skips and names the pin rather than passing quietly.
+Until then the policy is proven through the wire on this relay's own listener,
+not by cross-relay agreement.
 
 ## Running
 
@@ -303,10 +304,12 @@ Flags: `--port`, `--host`, `--ports=443,80|any`, `--allow-private`,
 `--allow-hosts=a.example,b.example|any`, `--allow-hosts-file=FILE`,
 `--deny-hosts=LIST`, `--deny-hosts-file=FILE`, `--max-streams`, `--idle-ms`,
 `--grace-ms`, `--max-conn-per-ip`, `--threads`, `--wt-port`, `--wt-cert`,
-`--wt-key`, `--policy-port`, `--policy-host`, `--policy-file`,
-`--log-destinations=on|off`. A list file is one entry per line, commas allowed, `#` starts a
-comment; an entry this build cannot read stops the relay (exit 2) rather than
-starting it with a list other than the one asked for. WebTransport is UDP:
+`--wt-key`, `--trusted-proxy=ADDR[/BITS]` (repeatable), `--policy-port`,
+`--policy-host`, `--policy-file`, `--log-destinations=on|off`. `--help` prints
+the list and exits 0. A list file
+is one entry per line, commas allowed, `#` starts a comment; an entry this build
+cannot read stops the relay (exit 2) rather than starting it with a list other
+than the one asked for. WebTransport is UDP:
 `--wt-port=0` picks a free port and the line
 
 ```
@@ -315,6 +318,24 @@ posthouse webtransport on 127.0.0.1:4433 cert-sha256=aa:bb:…
 
 is what a client pins. Without `--wt-cert`/`--wt-key` the endpoint generates a
 self-signed certificate, which is a harness convenience and not a deployment.
+`--wt-cert` and `--wt-key` are one certificate: one without the other, or either
+without `--wt-port`, stops the relay rather than being ignored.
+
+### The command line is checked before anything binds
+
+An argument this build does not understand is **not ignored**: it prints the
+usage on stderr and exits 2, because `--allow-host` for `--allow-hosts` is not a
+relay with a slightly wrong list, it is an open proxy that looks configured, and
+`--polciy-port` is a deployment that publishes nothing while the operator
+believes it publishes a card. The same holds for a value that does not parse
+(exit 2, naming the flag), a value on a flag that takes none, a repeated flag, a
+bare argument, and two sources for one list (`--allow-hosts` with
+`--allow-hosts-file`, or `--deny-hosts` with `--deny-hosts-file`), which is a
+mistake rather than a union.
+
+`tests/cli.rs` proves each refusal by launching the binary and reading its exit
+code and stderr — the defect was that a real process started — and holds one
+real command line to the startup line below.
 
 ## Running a public endpoint
 
@@ -360,11 +381,49 @@ What it is not: not the reference implementation, not an HTTP proxy (it cannot
 read what it forwards), not a TLS terminator, and it has no accounts, no
 authentication and no rate limiting beyond the policy numbers in `src/config.rs`.
 
+### Behind a proxy: `--trusted-proxy`
+
+A TLS-terminating proxy in front of the relay makes every internet client arrive
+from the proxy's address. The relay's only identity is the address a carrier is
+attributed to, so without this flag that identity is the proxy: one session
+bucket, one carrier bucket, and one address for every visitor. `--trusted-proxy`
+names the peers whose forwarded address is believed:
+
+```sh
+./target/release/posthouse --host=0.0.0.0 --port=8787 \
+    --trusted-proxy=10.60.1.2 --allow-hosts-file=/etc/posthouse/hosts.txt
+```
+
+- The client address is derived **only** when the immediate peer is in the list.
+  A header from any other peer is not read at all: a client that can choose its
+  own address can choose its own limits, so an untrusted peer's request is
+  attributed to the peer and nothing else happens.
+- The header is `x-forwarded-for`, and the address taken is the rightmost entry
+  that is not itself a trusted hop. `cf-connecting-ip` and `x-real-ip` are never
+  read: on the deployment this was measured against (2026-12-18, Caddy in front)
+  they arrive only as text the client sent, copied through verbatim.
+- A trusted peer whose chain names no client — absent, empty, unparseable, or
+  nothing but trusted hops — **fails closed** to the peer's own address and is
+  counted, one stderr line per occurrence:
+  `posthouse: trusted proxy 10.60.1.2 forwarded no address this relay can read; attributing the carrier to the peer (fallbacks=1)`.
+  A deployment that falls back on every carrier believes it has per-client
+  identity and does not, so the number is printed rather than inferred.
+- A trust entry that is not an address (or an address/prefix), and a prefix longer
+  than the address, stop the relay before it binds.
+- The cap that counts carriers per address is applied where a socket is accepted,
+  before the handshake says who the client is, so it still counts the peer. What
+  this flag changes is the address a **session** is bound to, which is what a
+  token reattaches against.
+- A WebTransport carrier is UDP and carries no HTTP headers: its identity is the
+  QUIC peer, and a proxy in front of the WebSocket carrier does not forward it.
+
 ## The policy card
 
 A deployment's policy, published at a URL a stranger can fetch without an
-account: the ports, the destination names, every cap, the retention, whether
-refused destinations are logged, and the operator's abuse address. The contract
+account: the ports, the destination names, every cap, which address a per-address
+limit counts (`client_address`: the peer, or the peers believed as proxies),
+the retention, whether refused destinations are logged, and the operator's abuse
+address. The contract
 and the schema are
 [docs/design/009-policy-card.md](https://github.com/getwtp/wayfarer/blob/main/docs/design/009-policy-card.md)
 in getwtp/wayfarer; this binary is held to it.
