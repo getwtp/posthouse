@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased — a policy card a stranger can check
+
+**The deployment's posture, published at a URL nobody needs an account for.**
+The threat model answers what the software is capable of; it cannot answer what a
+*specific* deployment does. `GET /policy` on its own listener does: the ports, the
+destination names, every cap, the retention, whether refused destinations are
+logged, and the operator's abuse address — assembled from the configuration the
+relay enforces, not from prose.
+
+- `--policy-port=8788` turns the card on; `--policy-host` defaults to
+  `127.0.0.1`, so publishing it is deliberate. `GET`/`HEAD /policy` only;
+  everything else is `404`/`405`, there is no authentication, and no path shares
+  a socket with the carrier listener.
+- **Unset is not off.** Every value carries a `source` (`default`, `configured`,
+  `unset`), and a member the operator never set is published as `"unset"` rather
+  than a fabricated default, so a reader can tell a choice from an absence.
+- `--policy-file` carries only what the software cannot know: the operator's
+  name, abuse address and notes, and how long their own log is kept. An absent
+  member is `unset`; a file that cannot be parsed stops the relay (exit 2).
+- `--log-destinations=on|off` controls the one line per refused destination;
+  the flag wins over the file whichever order they appear in.
+- The card is built once at startup and holds nothing per-connection: no source
+  address, destination, token, counter or uptime. A policy port that cannot bind
+  **fails startup** instead of running without its card.
+- No wire change: no frame, field, code or vector moves. The contract and the
+  JSON Schema are
+  [docs/design/009-policy-card.md](https://github.com/getwtp/wayfarer/blob/main/docs/design/009-policy-card.md).
+
+`tests/policy.rs` validates the documented schema, the unset/off distinction, the
+endpoint (JSON, HTML, `HEAD`, `405`, and `404` on every path that could report
+connection state), that a live connection changes nothing, that a taken policy
+port exits 2, and both command-line orders of the flag and the file. The same
+surface is in the Node reference relay, held to the same schema.
+
 ## Unreleased — a relay that refuses destinations it was not asked to serve
 
 **A host allowlist, so a public deployment names the origins it serves instead of

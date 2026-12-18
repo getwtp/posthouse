@@ -35,6 +35,9 @@ getrandom = "0.2"
 # WebTransport over HTTP/3 for the `webtransport` carrier. See README
 # "Dependencies" for what it buys and the fallback.
 wtransport = "0.7"
+# The policy card: the JSON it publishes and the `--policy-file` it reads. Not
+# on the data path; the schema is docs/design/009-policy-card.md in wayfarer.
+serde_json = "1"
 
 [features]
 # A counting global allocator for bench/profile's allocator measurement. Off by
@@ -42,10 +45,6 @@ wtransport = "0.7"
 # binary that counts is slower than the one users run.
 alloc-stats = []
 
-[dev-dependencies]
-# Reads `spec/vectors.json` in the tests. Test-only, like the `wtp` crate's own
-# vectors suite; nothing on the data path sees it.
-serde_json = "1"
 
 [profile.release]
 lto = "thin"
