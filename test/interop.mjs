@@ -11,12 +11,12 @@
 // tested against itself.
 
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { P, TestClient, createRelay, RELAY_DIR } from "./relay.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -86,13 +86,78 @@ function ok(name) {
   console.log(`ok  ${name}`);
 }
 
-// The Node relay this gate drives is the pinned wayfarer tag. The host policy
-// arrives there in getwtp/wayfarer#170, so until a tag carries it that parity
-// half cannot run: said out loud and counted as a skip, never as a pass. It
-// starts biting on the next pin without anyone editing this file.
-const pinnedHosts = await import(pathToFileURL(path.join(RELAY_DIR, "src", "hosts.mjs")).href).catch(
-  () => null,
-);
+// The Node relay this gate drives is whatever checkout `WTP_RELAY_DIR` names:
+// in CI, the pinned wayfarer release (`WAYFARER` in .github/workflows/ci.yml).
+// The destination-name policy is draft 02 §13, which landed after v1.2.0, so a
+// pin at v1.2.0 has no policy for the Node half of this cell to compare.
+//
+// Ask the relay rather than its file tree. A relay with the policy refuses a
+// name its own denylist names; one without serves it. The second answer is
+// asserted — bytes echoed — before it is reported as a skip, so this is never a
+// guess from a module's absence, an import that threw for another reason is
+// never read as "predates the policy", and a pin that answers neither way is a
+// failure rather than a skip. The first answer runs the parity unedited.
+const HOST_POLICY_RELEASE = "v1.3.0";
+
+function pinnedRelease() {
+  if (process.env.WAYFARER) return process.env.WAYFARER;
+  try {
+    const tag = execFileSync("git", ["describe", "--tags", "--abbrev=0"], {
+      cwd: path.dirname(RELAY_DIR),
+      stdio: ["ignore", "pipe", "ignore"],
+    })
+      .toString()
+      .trim();
+    return tag || "an untagged checkout";
+  } catch {
+    return "an untagged checkout";
+  }
+}
+
+/// One CONNECT to a name this relay's denylist names, on a relay whose
+/// allowlist admits it too: `true` when the name is served (no policy in this
+/// relay), `false` when it is refused by the denylist.
+async function servesNameItsDenylistNames() {
+  const probe = createRelay({
+    allowPorts: null,
+    allowPrivate: true,
+    allowHosts: ["localhost"],
+    denyHosts: ["localhost"],
+    log: () => {},
+  });
+  const server = http.createServer((req, res) => {
+    res.writeHead(200);
+    res.end("relay");
+  });
+  server.on("upgrade", probe.handleUpgrade);
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+  try {
+    const client = await TestClient.connectV2(port);
+    const id = client.open("localhost", origin.port);
+    client.write(id, Buffer.from("probe"));
+    const first = await client.next((f) => f.type === P.T.RESET || (f.stream === id && f.type === P.T.DATA));
+    client.close();
+    if (first.type === P.T.DATA) {
+      assert.equal(
+        first.payload.toString(),
+        "probe",
+        "a relay with no policy serves the name it was refused by either list",
+      );
+      return true;
+    }
+    const { code, reason } = P.decodeReset(first.payload);
+    assert.equal(
+      code,
+      P.CODE.BLOCKED_BY_POLICY,
+      `a relay that refuses this name must refuse it by policy, not ${code}`,
+    );
+    assert.match(reason, /deny-hosts/, "the denylist is what refused it, so the policy is present");
+    return false;
+  } finally {
+    server.close();
+  }
+}
 
 const origin = await echoOrigin();
 const relay = await rustRelay(["--allow-private", "--ports=any", "--grace-ms=400"]);
@@ -240,6 +305,20 @@ try {
 }
 
 // ---- §6.3, §13: the destination-name policy, on both relays ----
+//
+// The same three CONNECTs, with the same expectation, go to each relay: a name
+// outside the allowlist refused `BLOCKED_BY_POLICY` before it is dialled, a name
+// the denylist names refused even though the allowlist admits it, an admitted
+// name served. The codes and the policy each answer names are kept so the two
+// relays are compared to each other rather than each to its own copy of the
+// literals — a refusal's wording may differ between them, the code may not.
+const HOSTS = { refused: "notlocalhost", denied: "secret.localhost", admitted: "localhost" };
+const hostShape = ({ code, reason }) => ({
+  code,
+  policy: /allow-hosts/.test(reason) ? "allow-hosts" : /deny-hosts/.test(reason) ? "deny-hosts" : reason,
+});
+
+let rustHosts;
 {
   const strict = await rustRelay(
     ["--allow-private", "--ports=any", "--allow-hosts=localhost", "--deny-hosts=secret.localhost"],
@@ -261,6 +340,7 @@ try {
     const denied = await deniedClient.next((f) => f.type === P.T.RESET);
     assert.match(P.decodeReset(denied.payload).reason, /deny-hosts/);
     deniedClient.close();
+    rustHosts = { refused: { code, reason }, denied: P.decodeReset(denied.payload) };
 
     const admitted = await TestClient.connectV2(strict.port);
     const id = admitted.open("localhost", origin.port);
@@ -281,12 +361,17 @@ try {
     strict.child.kill();
   }
 }
-if (pinnedHosts === null) {
-  const pinned = process.env.WAYFARER ?? RELAY_DIR;
-  console.log(
-    `skip  Node relay: the pinned wayfarer relay (${pinned}) predates the host policy, which arrives in getwtp/wayfarer#170 — parity runs from the next pin`,
-  );
-  skipped.push("Node relay: the same three host-policy answers");
+if (await servesNameItsDenylistNames()) {
+  // Not a pass: this relay has no §13 policy, so there is no second answer to
+  // compare the Rust relay's against. Say which release closes the gap, and say
+  // it as a skip with the observation that produced it rather than as silence.
+  const reason =
+    `Node relay: §13 destination-name policy — the pinned wayfarer release (${pinnedRelease()}) ` +
+    `serves "${HOSTS.admitted}" while its own denylist names it, so this pin predates the policy; ` +
+    `the same three CONNECTs run against it unedited from ${HOST_POLICY_RELEASE}, the first tag after ` +
+    `v1.2.0 that can carry one`;
+  console.log(`skip  ${reason}`);
+  skipped.push(reason);
 } else {
   // The same three CONNECTs get the same three answers from the Node relay, so
   // the policy is one policy and not two ideas that agree by accident.
@@ -324,7 +409,19 @@ if (pinnedHosts === null) {
     admitted.write(id, Buffer.from("named"));
     assert.equal((await admitted.collect(id, 5)).toString(), "named");
     admitted.close();
-    ok("Node relay: the same host policy answers the same three CONNECTs");
+
+    // Parity, stated as a comparison: the Node relay's answers must have the
+    // Rust relay's code and name the same list, for the refused name and for
+    // the denied one. An admitted name is asserted above as bytes.
+    assert.deepEqual(
+      { refused: hostShape({ code, reason }), denied: hostShape(P.decodeReset(denied.payload)) },
+      { refused: hostShape(rustHosts.refused), denied: hostShape(rustHosts.denied) },
+      "both relays answer the same CONNECTs with the same code and the same policy",
+    );
+    ok(
+      `Node relay: answers as the Rust relay does — ${hostShape({ code, reason }).code} from both on a ` +
+        `name outside the allowlist and on a denied name, the admitted name served`,
+    );
   } finally {
     server.close();
   }
@@ -365,6 +462,11 @@ if (pinnedHosts === null) {
   }
 }
 
-console.log(`\n${results.length} interop checks passed${skipped.length ? `, ${skipped.length} skipped` : ""}`);
+// A skip is counted apart from a pass and named again here, never folded into
+// the total: `10 passed, 1 skipped` is not `11 passed`.
+console.log(
+  `\n${results.length} interop checks passed` +
+    (skipped.length ? `, ${skipped.length} skipped — not passes, and each one names what it cannot assert` : ""),
+);
 for (const name of skipped) console.log(`skip  ${name}`);
 await sleep(50);

@@ -96,8 +96,10 @@ before a resolver or a socket is touched — not a promise about who uses it.
   operator wrote.
 
 The same policy is in the Node reference relay (`allowHosts`/`denyHosts`,
-`--allow-hosts`/`--deny-hosts`), and `test/interop.mjs` sends the same three
-`CONNECT`s to both relays and requires the same answer from each.
+`--allow-hosts`/`--deny-hosts`). It is proven through the wire on this relay's own
+listener; the cross-relay parity cell in `test/interop.mjs` is wired but does not
+run yet — it skips, naming the wayfarer pin, until v1.3.0, because the pinned
+release predates §13.
 
 `tests/host_policy.rs` asserts every refusal through the wire — the code, the
 reason, and a session still answering `PING` — and every admission by bytes
