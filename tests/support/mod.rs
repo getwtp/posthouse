@@ -323,6 +323,21 @@ pub fn connect(stream: u32, port: u16) -> Vec<u8> {
     frame
 }
 
+/// A `CONNECT` that names a host and, optionally, carries the address to dial:
+/// the one frame a name policy and an `ip` option can arrive in together
+/// (§6.2), which is what makes "the option does not bypass the name" testable.
+pub fn connect_named(stream: u32, host: &str, ip: Option<[u8; 4]>, port: u16) -> Vec<u8> {
+    let opts = wtp::wire::connect::ConnectOpts {
+        ip: ip.map(|bytes| bytes.to_vec()),
+        ..Default::default()
+    };
+    let payload = wtp::wire::connect::encode(wtp::wire::connect::TCP, host, port, &opts)
+        .expect("encode connect");
+    let mut frame = Vec::new();
+    wtp::frame::put_frame(&mut frame, wtp::frame::CONNECT, 0, stream, &payload);
+    frame
+}
+
 pub fn data(stream: u32, payload: &[u8]) -> Vec<u8> {
     let mut frame = Vec::new();
     codec::data_into(&mut frame, stream, payload, false);

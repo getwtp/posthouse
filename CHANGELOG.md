@@ -1,5 +1,42 @@
 # Changelog
 
+## Unreleased — a relay that refuses destinations it was not asked to serve
+
+**A host allowlist, so a public deployment names the origins it serves instead of
+carrying every origin a peer asks for.** That is the architectural answer to
+abuse: the relay refuses a destination it was never asked to serve, at `CONNECT`,
+before a resolver or a socket is touched — not a promise about who uses it.
+
+- `--allow-hosts=a.example,sub.b.example` (or `--allow-hosts-file=FILE`), and
+  `--deny-hosts`/`--deny-hosts-file`. Entries match as a suffix on a **label
+  boundary**, so `example.com` admits `example.com` and `sub.example.com` and
+  never `notexample.com`; matching is case-insensitive, one trailing dot is
+  tolerated, and `*.example.com` admits subdomains without the apex.
+- The denylist wins wherever both lists match. The name is judged even when the
+  `CONNECT` carries an `ip` option, and an allowlist refuses an address literal
+  because there is no name to match — so neither is a way around the list.
+- A refusal is `RESET`/`BLOCKED_BY_POLICY` with a `reason` naming the list
+  (`host not in allow-hosts`, `blocked by deny-hosts`), the stream and not the
+  session, exactly as the port policy refuses (§6.4).
+- One line on stderr per refused destination: the name as asked, escaped and
+  capped so a peer cannot forge a log line, the port and the list.
+- **An empty allowlist is today's relay** — any public host on an allowed port —
+  and the startup line says so in those words. A demo runs that; a deployment
+  meant to serve the public runs the flag.
+- An entry that cannot be read stops the relay (exit 2) instead of being
+  skipped, and a list given both inline and from a file is an error, not a
+  union: a policy typo must never start a relay with a wider list than the
+  operator wrote.
+
+The same policy is in the Node reference relay (`allowHosts`/`denyHosts`,
+`--allow-hosts`/`--deny-hosts`), and `test/interop.mjs` sends the same three
+`CONNECT`s to both relays and requires the same answer from each.
+
+`tests/host_policy.rs` asserts every refusal through the wire — the code, the
+reason, and a session still answering `PING` — and every admission by bytes
+echoed from a real origin. The contract's wording is draft 02 §6.3, §6.4 and
+§13 (getwtp/wayfarer). No wire change: no frame, field, code or vector moves.
+
 ## 0.1.5 — a resumed window that cannot double
 
 **A resumed stream's window opens at `init_stream_window − in_flight`, so a

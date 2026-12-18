@@ -12,6 +12,7 @@ use super::{Conn, Fatal};
 use crate::address;
 use crate::codec;
 use crate::forward::{self, Target};
+use crate::host;
 use crate::route::Route;
 use crate::session::{CarrierMsg, Lookup, Meta, OpenFailure, OpenStream, StreamCtl, StreamKind};
 use crate::udp;
@@ -287,6 +288,20 @@ impl Conn {
                     .await;
                 return Ok(());
             }
+        }
+
+        // §6.3, §13: the destination-name policy, judged on the name as asked
+        // and before it is resolved or dialled — an `ip` option only chooses
+        // the address of a name this admits. One list for both protocols, so a
+        // UDP association cannot reach a host a TCP stream could not.
+        if let Err(refusal) = self.cfg.hosts.judge(&req.host) {
+            session.end_stream(id);
+            eprintln!("{}", host::refusal_line(&req.host, req.port, refusal));
+            self.refuse(id, BLOCKED_BY_POLICY, refusal.reason()).await;
+            return Ok(());
+        }
+
+        if is_udp {
             if !self.cfg.udp_port_allowed(req.port) {
                 session.end_stream(id);
                 let reason = format!("udp port {}", req.port);

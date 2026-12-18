@@ -273,6 +273,17 @@ Port policy, per-IP caps, idle timeouts, stream limits, the byte quota and the
 refusal codes are asserted through the wire in `test/interop.mjs` rather than by
 unit test, so the check is the protocol behaviour and not a private function.
 
+The **destination-name policy** is in both relays too (draft 02 §6.3, §13):
+`src/host.rs` here and `relay/src/hosts.mjs` there, rule for rule — suffix on a
+label boundary, case folded, one trailing dot, `*.example.com` for subdomains
+only, deny wins, and an empty allowlist meaning today's relay. It is judged at
+`CONNECT`, on the name as asked and before anything is resolved, so an `ip`
+option cannot carry a stream to a name the policy refused. `test/interop.mjs`
+sends the same three `CONNECT`s to both relays and requires the same answer from
+each, which is what keeps the two implementations from drifting — a cell that
+runs from the wayfarer pin that carries the policy and says so out loud, rather
+than passing quietly, until a pin predates it.
+
 ## Running
 
 ```sh
@@ -286,9 +297,13 @@ cargo build --release
 ```
 
 Flags: `--port`, `--host`, `--ports=443,80|any`, `--allow-private`,
-`--max-streams`, `--idle-ms`, `--grace-ms`, `--max-conn-per-ip`, `--threads`,
-`--wt-port`, `--wt-cert`, `--wt-key`. WebTransport is UDP: `--wt-port=0` picks a
-free port and the line
+`--allow-hosts=a.example,b.example|any`, `--allow-hosts-file=FILE`,
+`--deny-hosts=LIST`, `--deny-hosts-file=FILE`, `--max-streams`, `--idle-ms`,
+`--grace-ms`, `--max-conn-per-ip`, `--threads`, `--wt-port`, `--wt-cert`,
+`--wt-key`. A list file is one entry per line, commas allowed, `#` starts a
+comment; an entry this build cannot read stops the relay (exit 2) rather than
+starting it with a list other than the one asked for. WebTransport is UDP:
+`--wt-port=0` picks a free port and the line
 
 ```
 posthouse webtransport on 127.0.0.1:4433 cert-sha256=aa:bb:…
@@ -304,22 +319,34 @@ The relay is a dialer, not a web server: it speaks WebSocket (and, with
 public deployment is the binary plus a policy:
 
 ```sh
-./target/release/posthouse   --host=0.0.0.0 --port=443 --ports=443,80   --threads=4 --max-streams=256 --max-conn-per-ip=16   --wt-port=4433 --wt-cert=/etc/posthouse/cert.pem --wt-key=/etc/posthouse/key.pem
+./target/release/posthouse   --host=0.0.0.0 --port=443 --ports=443,80   --allow-hosts=app.example,assets.example,docs.example   --threads=4 --max-streams=256 --max-conn-per-ip=16   --wt-port=4433 --wt-cert=/etc/posthouse/cert.pem --wt-key=/etc/posthouse/key.pem
 ```
+
+The `--allow-hosts` line is the one that answers "what stops a stranger doing
+something illegal through my endpoint": the relay refuses every destination it
+was not asked to serve, at `CONNECT`, before a resolver or a socket is touched.
+See **Host policy** below for the matching rules.
 
 - **Never pass `--allow-private` publicly.** It disables the egress gate that
   keeps a peer out of loopback, link-local and the reserved ranges; it exists so
   the tests can dial an origin on 127.0.0.1.
 - **Never pass `--ports=any` publicly.** It removes the destination port
   allowlist; name the ports you mean (`--ports=443,80`).
+- **Run with `--allow-hosts`.** A relay deployed to serve the public names the
+  origins it serves; every other destination is refused. With no allowlist the
+  relay carries **any public host on an allowed port**, which is an open proxy:
+  that is what a demo runs, and the startup line says so in those words instead
+  of leaving it to be inferred.
 - **WebTransport needs a certificate a client can pin** through `--wt-cert` and
   `--wt-key`. The self-signed certificate generated when they are absent is a
   harness convenience: its sha-256 is printed for pinning, not for deployment.
 - The binary prints one line per listener at startup (`posthouse listening on
-  ...`, `posthouse webtransport on ... cert-sha256=...`) and a line for each
-  refusal with its WTP code. There is deliberately no metrics endpoint, no admin
-  API and no configuration file: flags only, so what is running is the command
-  line.
+  ...`, `posthouse webtransport on ... cert-sha256=...`), one line stating which
+  host policy it took, and one line on stderr for each destination a host policy
+  refused: the name as asked (escaped and capped, so a peer cannot forge a log
+  line), the port, and the list that refused it. The relay records destinations,
+  never content. There is deliberately no metrics endpoint, no admin API and no
+  configuration file: flags only, so what is running is the command line.
 - Run it under a supervisor that restarts it. A restart ends every session;
   session tokens do not survive the process and a client starts again with a
   fresh `HELLO`.
@@ -331,7 +358,7 @@ authentication and no rate limiting beyond the policy numbers in `src/config.rs`
 ## Tests and gates
 
 ```sh
-cargo test                      # window, address parity, negotiation, vectors
+cargo test                      # window, address parity, host policy, negotiation, vectors
 node test/interop.mjs           # Rust↔Node, both directions
 node test/webtransport.mjs      # A2's gate on the wire: WebTransport transfer, refusals, a stalled stream under loss
 node test/datagram.mjs          # A3's gate: datagram echo, loss and reorder, oversize, flood caps
@@ -431,6 +458,30 @@ client is the ceiling), while the per-core margin and the memory bound are the
 Rust relay's measured advantage. Note the Windows device: `posthouse` did not
 complete 100 concurrent streams there, and exited during the 64-stream isolated
 coupling configuration; every Linux run above passes.
+
+## Host policy
+
+Which destinations this relay serves by name is policy, not wire (draft 02
+§6.3, §13): a refusal is `RESET`/`BLOCKED_BY_POLICY` on that stream and the
+session survives. It is judged at `CONNECT`, on the name as asked, before a
+resolver or a socket is touched.
+
+| Rule | Why |
+|---|---|
+| An entry matches as a suffix on a **label boundary** | `example.com` admits `example.com` and `sub.example.com` and never `notexample.com`. A plain string suffix would let a stranger register `notexample.com` and be served. |
+| Matching is case-insensitive, one trailing dot tolerated | DNS is case-insensitive and a fully qualified name ends in a dot, so both spellings are the same destination to the resolver and must be the same destination here. |
+| `*.example.com` admits subdomains and not the apex | An operator who serves `app.example.com` and not `example.com` says so; the two kinds of entry are written separately rather than one entry meaning both. |
+| The **denylist wins** | A destination an operator blocked can never be reached by also being allowed. |
+| The name is judged even when the `CONNECT` carries an `ip` option | The option chooses the address of a covered name. Judged on the address instead, the allowlist would be one line of protocol away from bypassed. |
+| An allowlist admits names only | A destination with no name to match — an address literal — is refused while an allowlist is configured. |
+| An unreadable entry stops the relay | Exit 2 with the entry and the reason. A typo that quietly widened the list would be a policy the operator did not ask for. |
+| **No allowlist is today's relay** | Any public host on an allowed port: an open proxy, and what a demo runs. The startup line says so in those words. |
+
+The reverse direction is the point: an operator who serves a public deployment
+names the origins it serves and the relay refuses everything else, which is the
+architectural answer to "what stops a stranger doing something illegal through
+my endpoint". A `--deny-hosts` list stands on its own for an operator who wants
+to block a few names without closing the relay.
 
 ## Datagram policy, as numbers
 

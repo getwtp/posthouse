@@ -3,6 +3,8 @@
 
 use std::time::Duration;
 
+use crate::host::HostPolicy;
+
 /// Largest `DATA` payload the relay puts in one frame. Also the read buffer for
 /// an origin socket, so one stream holds at most this many bytes in the hot path.
 pub const CHUNK: usize = 64 * 1024;
@@ -37,6 +39,10 @@ pub const BURST_BYTES: usize = 1 << 20;
 pub struct Config {
     /// Destination ports a `CONNECT` may name. `None` allows every port.
     pub allow_ports: Option<Vec<u16>>,
+    /// Destination names a `CONNECT` may name, and names it may not (§6.3,
+    /// §13). Empty is today's relay: any public host on an allowed port, which
+    /// is an open proxy and what a demo runs.
+    pub hosts: HostPolicy,
     /// Whether destinations inside private, loopback or link-local ranges may
     /// be dialled. Off in production; on for a local test harness.
     pub allow_private: bool,
@@ -125,6 +131,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             allow_ports: Some(vec![443, 80]),
+            hosts: HostPolicy::default(),
             allow_private: false,
             max_streams: 256,
             init_stream_window: 262_144,

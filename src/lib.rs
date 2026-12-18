@@ -25,6 +25,7 @@ pub mod carrier;
 pub mod codec;
 pub mod config;
 pub mod forward;
+pub mod host;
 pub mod negotiate;
 pub mod pool;
 pub mod rate;
