@@ -1056,7 +1056,46 @@ impl Sessions {
 
 #[cfg(test)]
 mod tests {
-    use super::RecvLedger;
+    use super::{RecvLedger, Session};
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
+
+    fn session(account: Option<crate::ticket::Account>, byte_limit: u64) -> Session {
+        let cfg = Arc::new(crate::Config {
+            session_byte_limit: byte_limit,
+            ..crate::Config::default()
+        });
+        Session::new(1, IpAddr::V4(Ipv4Addr::LOCALHOST), 2, cfg, account)
+    }
+
+    /// §1, §3: the session's inbound wall is the class's number, and it is the
+    /// relay's — a ticket cannot raise it by naming a class with a bigger number,
+    /// because the numbers are this binary's and the name only selects a row.
+    #[test]
+    fn a_class_sets_the_byte_limit_the_session_enforces() {
+        let class = crate::config::quota_class("free").expect("free");
+        let account = crate::ticket::Account {
+            id: "acct-1".to_string(),
+            class,
+        };
+        let bound = session(Some(account), 1_048_576);
+        assert!(bound.add_bytes_in(class.session_bytes));
+        assert!(
+            !bound.add_bytes_in(1),
+            "one byte past the class's number is spent"
+        );
+    }
+
+    /// The control: without a ticket the session keeps the process's own quota,
+    /// which is what every relay before accounts did.
+    #[test]
+    fn an_unauthenticated_session_keeps_the_process_quota() {
+        let plain = session(None, 1_024);
+        assert!(plain.add_bytes_in(1_024));
+        assert!(!plain.add_bytes_in(1));
+        // And zero is still "off", not "nothing".
+        assert!(session(None, 0).add_bytes_in(u64::MAX));
+    }
 
     fn ledger(window: u32) -> RecvLedger {
         RecvLedger {
