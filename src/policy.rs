@@ -53,6 +53,7 @@ pub struct Sources {
     pub udp_ports: bool,
     pub hosts: bool,
     pub private_ranges: bool,
+    pub trusted_proxies: bool,
     pub connections_per_ip: bool,
     pub carriers_per_session: bool,
     pub streams_per_carrier: bool,
@@ -261,6 +262,27 @@ fn card(cfg: &Config) -> Value {
             "policy": if cfg.allow_private { "allowed" } else { "refused" },
             "source": source(sources.private_ranges),
         },
+        // §0: what a per-address limit on this deployment actually counts. A
+        // relay behind a proxy without a trust list counts the proxy, and says
+        // so here rather than leaving it to be inferred from the caps.
+        "client_address": {
+            "policy": if cfg.trusted_proxies.is_empty() {
+                "peer"
+            } else {
+                "trusted-proxy"
+            },
+            "trusted": cfg
+                .trusted_proxies
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            "header": if cfg.trusted_proxies.is_empty() {
+                Value::Null
+            } else {
+                json!(crate::client::FORWARDED)
+            },
+            "source": source(sources.trusted_proxies),
+        },
         "limits": {
             "connections_per_ip": number(cfg.max_connections_per_ip as u64, sources.connections_per_ip),
             "carriers_per_session": number(cfg.max_carriers_per_session as u64, sources.carriers_per_session),
@@ -344,6 +366,20 @@ fn names(value: &Value) -> String {
     }
 }
 
+/// What a per-address limit counts on this deployment: the peer, or the address
+/// a named proxy forwards. A reader who is told only the caps cannot tell the two
+/// apart, and on a proxied relay they are not the same number.
+fn client_address(entry: &Value) -> String {
+    match entry["policy"].as_str() {
+        Some("trusted-proxy") => format!(
+            "forwarded by {} — read from <code>{}</code>",
+            names(&entry["trusted"]),
+            esc(entry["header"].as_str().unwrap_or("")),
+        ),
+        _ => "<b>the peer</b> — one address, and behind a proxy that is the proxy".to_string(),
+    }
+}
+
 fn render_html(card: &Value) -> String {
     let relay = &card["relay"];
     let tcp = &card["ports"]["tcp"];
@@ -418,6 +454,10 @@ fn render_html(card: &Value) -> String {
     html.push_str(&row(
         "Private ranges",
         card["private_ranges"]["policy"].as_str().unwrap_or(""),
+    ));
+    html.push_str(&row(
+        "Client address",
+        &client_address(&card["client_address"]),
     ));
     html.push_str("</table>\n<h2>Limits</h2>\n<table>\n");
     html.push_str(&row(

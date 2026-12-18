@@ -15,6 +15,8 @@
 use std::fmt;
 use std::net::SocketAddr;
 
+use crate::client::Net;
+
 /// What a flag accepts. This is the whole vocabulary of the command line.
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -35,6 +37,9 @@ enum Kind {
     Ports,
     /// `--name=ADDR`, an address literal; the ports are the flags' own.
     Addr,
+    /// `--name=ADDR|ADDR/BITS`, an address or a block. Repeatable: a trust
+    /// list is a set, and one deployment can sit behind more than one proxy.
+    AddrNet,
 }
 
 impl Kind {
@@ -49,7 +54,14 @@ impl Kind {
             Kind::U32 | Kind::U64 | Kind::Usize => "a whole number",
             Kind::Ports => "any, or a comma-separated list of port numbers",
             Kind::Addr => "an IPv4 or IPv6 address",
+            Kind::AddrNet => "an address or address/prefix, e.g. 10.60.1.2 or 10.60.0.0/16",
         }
+    }
+
+    /// Whether the flag may be given more than once and mean a set. Every other
+    /// flag given twice is a mistake (§ the module docs), so this is opt-in.
+    fn repeatable(self) -> bool {
+        matches!(self, Kind::AddrNet)
     }
 
     /// The spelling shown in the usage list.
@@ -61,6 +73,7 @@ impl Kind {
             Kind::File => format!("--{name}=FILE"),
             Kind::Ports => format!("--{name}=any|PORT,..."),
             Kind::Addr => format!("--{name}=ADDR"),
+            Kind::AddrNet => format!("--{name}=ADDR[/BITS]"),
             _ => format!("--{name}=N"),
         }
     }
@@ -158,6 +171,11 @@ const FLAGS: &[Flag] = &[
         name: "max-sessions",
         kind: Kind::Usize,
         help: "live sessions the relay will hold",
+    },
+    Flag {
+        name: "trusted-proxy",
+        kind: Kind::AddrNet,
+        help: "peer whose forwarded client address is believed; repeatable (default none)",
     },
     Flag {
         name: "udp-ports",
@@ -323,6 +341,7 @@ enum Stored {
     /// `None` is `any`: the gate is off, which is a decision, not an absence.
     Ports(Option<Vec<u16>>),
     Switch(bool),
+    Net(Net),
 }
 
 impl Options {
@@ -370,6 +389,17 @@ impl Options {
         })
     }
 
+    /// Every entry of a repeatable net flag, in the order given.
+    pub fn nets(&self, name: &str) -> Vec<Net> {
+        self.values
+            .iter()
+            .filter_map(|(seen, value)| match value {
+                Stored::Net(net) if *seen == name => Some(*net),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn switch(&self, name: &str) -> Option<bool> {
         self.values.iter().find_map(|(seen, value)| match value {
             Stored::Switch(on) if *seen == name => Some(*on),
@@ -396,7 +426,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, Failure
             .iter()
             .find(|flag| flag.name == name)
             .ok_or_else(|| Failure::Unknown(name.to_string()))?;
-        if values.iter().any(|(seen, _)| *seen == flag.name) {
+        if !flag.kind.repeatable() && values.iter().any(|(seen, _)| *seen == flag.name) {
             return Err(Failure::Duplicate(flag.name));
         }
         let stored = match (flag.kind, value) {
@@ -432,6 +462,7 @@ fn store(kind: Kind, flag: &'static str, value: &str) -> Result<Stored, Failure>
                 Ok(Stored::Text(value.to_string()))
             }
         }
+        Kind::AddrNet => Net::parse(value).map(Stored::Net).map_err(|_| bad()),
         Kind::Addr => {
             if format!("{value}:0").parse::<SocketAddr>().is_ok() {
                 Ok(Stored::Text(value.to_string()))
@@ -485,6 +516,7 @@ mod tests {
                 Kind::Switch => "on",
                 Kind::Ports => "any",
                 Kind::Addr => "127.0.0.1",
+                Kind::AddrNet => "10.60.1.2",
                 Kind::List | Kind::File => "x",
                 _ => "1",
             };
@@ -498,6 +530,30 @@ mod tests {
         let error = parse(args(&["--allow-host=a.example"])).unwrap_err();
         assert_eq!(error, Failure::Unknown("allow-host".to_string()));
         assert!(error.to_string().contains("--allow-host"));
+    }
+
+    #[test]
+    fn a_trust_list_is_a_set_and_every_other_flag_is_not() {
+        let line = args(&["--trusted-proxy=10.60.1.2", "--trusted-proxy=10.60.0.0/16"]);
+        let opts = parse(line).expect("a repeated trust entry");
+        assert_eq!(
+            opts.nets("trusted-proxy")
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["10.60.1.2/32", "10.60.0.0/16"]
+        );
+        let error = parse(args(&["--port=1", "--port=2"])).unwrap_err();
+        assert_eq!(
+            error,
+            Failure::Duplicate("port"),
+            "a repeated flag stays a mistake"
+        );
+        let error = parse(args(&["--trusted-proxy=10.60.1.2/40"])).unwrap_err();
+        assert!(
+            error.to_string().contains("--trusted-proxy"),
+            "a bad trust entry names its flag: {error}"
+        );
     }
 
     #[test]

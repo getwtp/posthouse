@@ -83,6 +83,7 @@ fn assert_schema(card: &Value) {
             "ports",
             "hosts",
             "private_ranges",
+            "client_address",
             "limits",
             "datagrams",
             "retention",
@@ -131,6 +132,26 @@ fn assert_schema(card: &Value) {
     let private = card["private_ranges"]["policy"].as_str().unwrap();
     assert!(private == "refused" || private == "allowed");
     assert_source(&card["private_ranges"], "private_ranges");
+
+    keys(
+        &card["client_address"],
+        &["policy", "trusted", "header", "source"],
+        "client_address",
+    );
+    let client = card["client_address"]["policy"].as_str().unwrap();
+    assert!(client == "peer" || client == "trusted-proxy");
+    assert!(card["client_address"]["trusted"].is_array());
+    assert_source(&card["client_address"], "client_address");
+    if client == "peer" {
+        assert_eq!(card["client_address"]["trusted"], json!([]));
+        assert!(card["client_address"]["header"].is_null());
+    } else {
+        assert!(card["client_address"]["header"] == "x-forwarded-for");
+        assert!(!card["client_address"]["trusted"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
 
     keys(
         &card["limits"],
@@ -472,7 +493,7 @@ fn the_endpoint_serves_the_card_and_nothing_about_a_connection() {
     assert!(json.contains("content-type: application/json"));
     assert!(json.contains("cache-control: no-store"));
     assert!(json.contains("access-control-allow-origin: *"));
-    // The body is the whole document, and no more: ten members, no counters.
+    // The body is the whole document, and no more: eleven members, no counters.
     for absent in [
         "\"sessions\"",
         "\"carriers\"",
@@ -597,4 +618,77 @@ fn the_flag_wins_over_the_policy_file_in_both_orders() {
     }
 
     let _ = fs::remove_file(file);
+}
+
+// --- §0: the client address the card is asked about --------------------------
+
+/// A stranger reading the card can tell whether a per-address limit on this
+/// deployment counts one client or the proxy in front of all of them. The flag is
+/// read back from the card, never from the command line we passed: the card is
+/// what the binary reports about itself.
+#[test]
+fn the_card_publishes_the_peers_it_believes_for_the_client_address() {
+    let port = free_port();
+    let _relay = spawn_policy(
+        port,
+        &["--trusted-proxy=10.60.1.2", "--trusted-proxy=fd00::/8"],
+    );
+    let card = wait_for_card(port);
+    assert_schema(&card);
+    assert_eq!(card["client_address"]["policy"], "trusted-proxy");
+    assert_eq!(
+        card["client_address"]["trusted"],
+        json!(["10.60.1.2/32", "fd00::/8"])
+    );
+    assert_eq!(card["client_address"]["header"], "x-forwarded-for");
+    assert_eq!(card["client_address"]["source"], "configured");
+
+    let html = get(port, "/policy", "text/html").unwrap();
+    assert!(html.contains("10.60.1.2/32"), "the page names the peers");
+    assert!(html.contains("x-forwarded-for"));
+}
+
+/// Without the flag the card says so: the peer is the client, which behind a
+/// proxy is one bucket for every visitor. The absence is published as a default
+/// value, not as silence.
+#[test]
+fn a_relay_without_a_trust_list_publishes_the_peer_as_the_client_address() {
+    let port = free_port();
+    let _relay = spawn_policy(port, &[]);
+    let card = wait_for_card(port);
+    assert_eq!(card["client_address"]["policy"], "peer");
+    assert_eq!(card["client_address"]["trusted"], json!([]));
+    assert!(card["client_address"]["header"].is_null());
+    assert_eq!(card["client_address"]["source"], "default");
+}
+
+/// A trust entry that is not an address stops the relay before it binds, the way
+/// every other unparseable value does: a trust list read loosely is a trust list
+/// that believes somebody the operator did not name.
+#[test]
+fn a_trust_entry_that_is_not_an_address_refuses_to_start() {
+    for bad in ["10.60.1.2/33", "proxy.example", "10.60.1", "10.60.1.2/x"] {
+        let port = free_port();
+        let child = Command::new(env!("CARGO_BIN_EXE_posthouse"))
+            .args([
+                "--host=127.0.0.1",
+                "--port=0",
+                &format!("--policy-port={port}"),
+                &format!("--trusted-proxy={bad}"),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("posthouse runs");
+        assert_eq!(
+            child.status.code(),
+            Some(2),
+            "--trusted-proxy={bad} must be refused"
+        );
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            stderr.contains("--trusted-proxy"),
+            "the refusal names the flag: {stderr}"
+        );
+    }
 }
