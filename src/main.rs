@@ -157,6 +157,57 @@ fn main() {
     let wt_key = flag("wt-key");
     cfg.webtransport = wt_port.is_some();
 
+    // Which values the operator chose, so the policy card publishes a default as
+    // a default rather than as a decision.
+    cfg.sources.ports = flag("ports").is_some();
+    cfg.sources.udp_ports = flag("udp-ports").is_some();
+    cfg.sources.hosts = flag("allow-hosts").is_some()
+        || flag("allow-hosts-file").is_some()
+        || flag("deny-hosts").is_some()
+        || flag("deny-hosts-file").is_some();
+    cfg.sources.private_ranges = has("allow-private");
+    cfg.sources.connections_per_ip = flag("max-conn-per-ip").is_some();
+    cfg.sources.streams_per_carrier = flag("max-streams").is_some();
+    cfg.sources.session_grace_ms = flag("grace-ms").is_some();
+    cfg.sources.retained_streams = flag("retained-streams").is_some();
+    cfg.sources.retained_bytes = flag("retained-bytes").is_some();
+    cfg.sources.datagrams = flag("udp-ports").is_some()
+        || flag("max-datagram").is_some()
+        || flag("max-udp").is_some()
+        || flag("udp-rate").is_some()
+        || flag("udp-session-rate").is_some()
+        || flag("udp-out-rate").is_some()
+        || flag("udp-idle-ms").is_some();
+
+    // The policy card (draft 02 §13, docs/design/009-policy-card.md in
+    // getwtp/wayfarer). The file supplies only what the software cannot know;
+    // the flag is what the relay enforces and wins over the file whichever
+    // order the two appear in.
+    if let Some(path) = flag("policy-file") {
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| die(&format!("--policy-file={path}: {err}")));
+        cfg.declaration =
+            posthouse::policy::Declaration::parse(&text).unwrap_or_else(|err| die(&err));
+    }
+    let policy_port: Option<u16> = flag("policy-port").map(|value| {
+        value
+            .parse()
+            .unwrap_or_else(|_| die(&format!("--policy-port={value}: expected a port number")))
+    });
+    if policy_port.is_none() && flag("policy-file").is_some() {
+        eprintln!("posthouse: --policy-file has no effect without --policy-port");
+    }
+    let policy_host = flag("policy-host").unwrap_or_else(|| "127.0.0.1".to_string());
+    let declared_logging = cfg.declaration.logging.destinations;
+    let log_flag = flag("log-destinations");
+    cfg.log_destinations = match log_flag.as_deref() {
+        Some("on") => true,
+        Some("off") => false,
+        Some(other) => die(&format!("--log-destinations={other}: expected on or off")),
+        None => declared_logging.unwrap_or(true),
+    };
+    cfg.sources.logging_destinations = log_flag.is_some() || declared_logging.is_some();
+
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all();
     if threads > 0 {
@@ -166,9 +217,29 @@ fn main() {
 
     runtime.block_on(async move {
         let addr: SocketAddr = format!("{host}:{port}").parse().expect("address");
+        // The card's listener is bound before the carrier listener serves
+        // anything: an operator who asked for a published policy hears that it
+        // is not published, rather than running a relay whose card is missing.
+        let policy = match policy_port {
+            None => None,
+            Some(policy_port) => {
+                let policy_addr: SocketAddr = format!("{policy_host}:{policy_port}")
+                    .parse()
+                    .unwrap_or_else(|err| die(&format!("--policy-host={policy_host}: {err}")));
+                let listener = TcpListener::bind(policy_addr).await.unwrap_or_else(|err| {
+                    die(&format!("--policy-port={policy_port}: cannot bind {policy_addr}: {err}"))
+                });
+                let bound = listener.local_addr().expect("policy address");
+                let card = std::sync::Arc::new(posthouse::policy::PolicyCard::build(&cfg));
+                Some((listener, bound, card))
+            }
+        };
         let listener = TcpListener::bind(addr).await.expect("bind");
         let bound = listener.local_addr().expect("local address");
         println!("posthouse listening on {bound}");
+        if let Some((_, card_addr, _)) = &policy {
+            println!("posthouse policy card on http://{card_addr}/policy (read-only, no account)");
+        }
         println!(
             "posthouse policy ports={} private={} max_streams={} idle_ms={} udp_ports={} max_datagram={} max_udp={} udp_rate={} udp_out_rate={} udp_idle_ms={}",
             match &cfg.allow_ports {
@@ -226,6 +297,9 @@ fn main() {
         });
 
         let shared = Shared::new(cfg);
+        if let Some((policy_listener, _, card)) = policy {
+            tokio::spawn(async move { posthouse::policy::serve(policy_listener, card).await });
+        }
         if let Some(wt_port) = wt_port {
             let identity = match (wt_cert, wt_key) {
                 (Some(cert), Some(key)) => Identity::load_pemfiles(cert, key)

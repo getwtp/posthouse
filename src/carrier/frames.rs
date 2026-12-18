@@ -296,7 +296,9 @@ impl Conn {
         // UDP association cannot reach a host a TCP stream could not.
         if let Err(refusal) = self.cfg.hosts.judge(&req.host) {
             session.end_stream(id);
-            eprintln!("{}", host::refusal_line(&req.host, req.port, refusal));
+            if self.cfg.log_destinations {
+                eprintln!("{}", host::refusal_line(&req.host, req.port, refusal));
+            }
             self.refuse(id, BLOCKED_BY_POLICY, refusal.reason()).await;
             return Ok(());
         }

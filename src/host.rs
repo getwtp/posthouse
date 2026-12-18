@@ -63,6 +63,14 @@ impl Rule {
             None => false,
         }
     }
+
+    /// The entry as it was written, for the published card.
+    pub fn text(&self) -> String {
+        match self.wildcard {
+            true => format!("*.{}", self.name),
+            false => self.name.clone(),
+        }
+    }
 }
 
 /// Which list refused a name, and so what the client's `reason` and the relay's
@@ -131,6 +139,18 @@ impl HostPolicy {
 
     pub fn allow_len(&self) -> usize {
         self.allow.as_ref().map_or(0, Vec::len)
+    }
+
+    /// The rules as the operator wrote them, for the policy card: names in
+    /// order, with a leading `*.` kept. `None` is no allowlist.
+    pub fn allow_entries(&self) -> Option<Vec<String>> {
+        self.allow
+            .as_ref()
+            .map(|rules| rules.iter().map(Rule::text).collect())
+    }
+
+    pub fn deny_entries(&self) -> Vec<String> {
+        self.deny.iter().map(Rule::text).collect()
     }
 
     /// Whether this `CONNECT`'s host may be dialled. An allowlist admits the

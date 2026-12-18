@@ -88,6 +88,7 @@ Deliberately **not** here, and not advertised in any capability list:
 |---|---|
 | `src/config.rs` | Policy numbers, and the queue caps that bound memory. |
 | `src/address.rs` | The egress gate, ported from `relay/src/address.mjs`. |
+| `src/policy.rs` | The policy card: its JSON and HTML, the `--policy-file` declaration, and its own listener. |
 | `src/negotiate.rs` | Version selection, caps encoding, caps checks, session caps key. |
 | `src/codec.rs` | Frame builders and message decoding, over `wtp`. |
 | `src/session.rs` | Sessions, the token chain, carrier slots, the stream table, retained streams. |
@@ -123,8 +124,10 @@ one, what it buys, and what happens without it:
 | `getrandom` | 16-byte session tokens from the OS CSPRNG (§8.4). | `/dev/urandom` on unix, `RtlGenRandom` on Windows. If randomness fails, the relay sends no token and the next attach starts a fresh session (fail closed). |
 | `wtransport` 0.7 | The WebTransport-over-HTTP/3 server: QUIC (through `quinn` 0.11), the HTTP/3 CONNECT upgrade, WebTransport stream headers and capsules, and the TLS 1.3 identity. It is the only reason there is a QUIC carrier at all — writing HTTP/3 in this crate would be a second protocol implementation, which `AGENTS.md` rule 3 forbids. | Ship the WebSocket carrier alone and keep `carrier = 3` unadvertised: the plan's own risk note says a capability that does not work stays off rather than being faked over TCP. A hand-rolled `quinn` + `h3` + `h3-webtransport` stack is the middle road, and it was rejected as three dependencies doing what one crate does, each with its own draft-version skew. |
 
-Test-only: `serde_json`, to read `spec/vectors.json` in `tests/vectors.rs`. It is
-not on the data path.
+`serde_json` is on the policy card's path, not the data path: it serialises the
+card and parses `--policy-file`. It was already a dev-dependency (the vectors
+suite reads `spec/vectors.json`), so the tree grows no new crate; every byte the
+relay forwards still moves without touching it.
 
 `wtp`'s `carrier` capability is one registry entry per value, on both sides:
 this relay advertises `carrier` three times — `1`, `3`, and (v2 only) `4` — and
@@ -300,7 +303,8 @@ Flags: `--port`, `--host`, `--ports=443,80|any`, `--allow-private`,
 `--allow-hosts=a.example,b.example|any`, `--allow-hosts-file=FILE`,
 `--deny-hosts=LIST`, `--deny-hosts-file=FILE`, `--max-streams`, `--idle-ms`,
 `--grace-ms`, `--max-conn-per-ip`, `--threads`, `--wt-port`, `--wt-cert`,
-`--wt-key`. A list file is one entry per line, commas allowed, `#` starts a
+`--wt-key`, `--policy-port`, `--policy-host`, `--policy-file`,
+`--log-destinations=on|off`. A list file is one entry per line, commas allowed, `#` starts a
 comment; an entry this build cannot read stops the relay (exit 2) rather than
 starting it with a list other than the one asked for. WebTransport is UDP:
 `--wt-port=0` picks a free port and the line
@@ -345,8 +349,9 @@ See **Host policy** below for the matching rules.
   host policy it took, and one line on stderr for each destination a host policy
   refused: the name as asked (escaped and capped, so a peer cannot forge a log
   line), the port, and the list that refused it. The relay records destinations,
-  never content. There is deliberately no metrics endpoint, no admin API and no
-  configuration file: flags only, so what is running is the command line.
+  never content. There is deliberately no metrics endpoint and no admin API; the
+  only file it reads is the policy declaration below, so what is running is the
+  command line with that one block beside it.
 - Run it under a supervisor that restarts it. A restart ends every session;
   session tokens do not survive the process and a client starts again with a
   fresh `HELLO`.
@@ -355,10 +360,69 @@ What it is not: not the reference implementation, not an HTTP proxy (it cannot
 read what it forwards), not a TLS terminator, and it has no accounts, no
 authentication and no rate limiting beyond the policy numbers in `src/config.rs`.
 
+## The policy card
+
+A deployment's policy, published at a URL a stranger can fetch without an
+account: the ports, the destination names, every cap, the retention, whether
+refused destinations are logged, and the operator's abuse address. The contract
+and the schema are
+[docs/design/009-policy-card.md](https://github.com/getwtp/wayfarer/blob/main/docs/design/009-policy-card.md)
+in getwtp/wayfarer; this binary is held to it.
+
+```sh
+./target/release/posthouse   --host=0.0.0.0 --port=443 --ports=443,80   --allow-hosts-file=/etc/posthouse/hosts.txt   --policy-port=8788 --policy-file=/etc/posthouse/policy.json
+curl -sS https://policy.example.com/policy | jq .
+```
+
+The card listens on its own port and is off unless `--policy-port` is given;
+`--policy-host` defaults to `127.0.0.1`, so publishing it is a deliberate choice.
+Put a TLS-terminating proxy in front of it (Caddy, nginx) and point a name at
+that port:
+
+```
+policy.example.com {
+    reverse_proxy 127.0.0.1:8788
+}
+```
+
+`--policy-file` is a **declaration, not a second configuration**: it carries only
+what the software cannot know, so the card can never describe a posture the relay
+does not have.
+
+```json
+{
+  "operator": {
+    "name": "Example Operator",
+    "abuse": "abuse@example.com",
+    "notes": "Signups are open; reports are answered within two days."
+  },
+  "logging": { "destinations": "on", "retention": "30 days" }
+}
+```
+
+Every member is optional, and an absent member is published as `unset` — never
+as a default — because a reader cannot tell "off" from "unset" in the other
+direction. `logging.destinations` may also be set by `--log-destinations`, which
+stops the refusal line from being written at all; the flag is what the relay
+enforces, so it wins over the file whichever order the two appear in. A file
+that cannot be parsed stops the relay (exit 2) rather than publishing a card
+that is not the deployment.
+
+The card is generated once, at startup, from the values above. It holds no
+source address, no destination, no token and no count, and a request never
+reaches relay state; the only paths it serves are `GET`/`HEAD /policy`, and the
+listener never shares a socket with the carrier listener. A policy port that
+cannot bind **stops the relay** instead of running with the card missing: an
+operator who asked for a published policy must hear that it is not published.
+
+The first line anyone reads is the one that matters: `hosts.policy` is either
+`allowlist` (with the names) or `open` (the open-proxy posture), and
+`operator.abuse` is `unset` when nobody has published a way to report abuse.
+
 ## Tests and gates
 
 ```sh
-cargo test                      # window, address parity, host policy, negotiation, vectors
+cargo test                      # window, address parity, host policy, policy card, negotiation, vectors
 node test/interop.mjs           # Rust↔Node, both directions
 node test/webtransport.mjs      # A2's gate on the wire: WebTransport transfer, refusals, a stalled stream under loss
 node test/datagram.mjs          # A3's gate: datagram echo, loss and reorder, oversize, flood caps

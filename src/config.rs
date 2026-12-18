@@ -125,6 +125,17 @@ pub struct Config {
     pub udp_idle_timeout: Duration,
     /// The `retry-after` a `THROTTLED` refusal carries, in seconds (§6.4).
     pub udp_retry_after: u64,
+    /// What the policy card publishes about who runs this relay and how long
+    /// their own logs are kept, from `--policy-file`
+    /// (docs/design/009-policy-card.md in getwtp/wayfarer).
+    pub declaration: crate::policy::Declaration,
+    /// Whether this relay writes a line for each refused destination. `on` is
+    /// the default and the only thing ever written: no forwarded bytes, no
+    /// accepted destination and no source address.
+    pub log_destinations: bool,
+    /// Which policy values the operator configured, so the card can publish a
+    /// default as a default rather than as a decision.
+    pub sources: crate::policy::Sources,
 }
 
 impl Default for Config {
@@ -182,6 +193,9 @@ impl Default for Config {
             // carrier's own idle timeout.
             udp_idle_timeout: Duration::from_secs(60),
             udp_retry_after: 1,
+            declaration: crate::policy::Declaration::default(),
+            log_destinations: true,
+            sources: crate::policy::Sources::default(),
         }
     }
 }
