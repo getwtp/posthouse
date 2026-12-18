@@ -1,61 +1,156 @@
 # Changelog
 
-## Unreleased — a queue bound that is a bound on the queue
+## 0.1.6 — a stream's queued bytes are charged where they are queued, and a dead carrier's channel no longer skips them
 
-**The per-stream queue is charged where a stream hands bytes over, not where a
-carrier finally dispatches them.** `Gate::room` admitted a producer below four
-queued items, and the counter it read was raised by the carrier when it moved a
-chunk out of its channel — and that channel holds `CARRIER_QUEUE` (128) messages
-no carrier has looked at. A fast origin feeding a client that never credited
-therefore kept handing bytes over while the counter still read zero: measured at
-the wire, 16 streams put 7,208,960 bytes into the channel and called it 4 MiB of
-queue, and the session's retention cap was reached by data no carrier had taken.
-The charge now starts at the hand-off and travels with the bytes
-(posthouse#39).
+**A `Data` message sitting in a carrier's channel when that carrier died was
+lost, never entered the stream's replay buffer, and a resume then numbered the
+bytes after it as delivered — so the client went on reading and got the wrong
+bytes to the end of the stream.** That is the defect this release is for. It is
+silent corruption and not a stall: nothing failed, nothing was logged, and the
+only witness was the payload. It was rare only because the old per-stream queue
+bound let the channel stay mostly empty — the bound was enforced on what a carrier
+had *dispatched*, so bytes rarely sat anywhere a dying carrier could take them —
+and charging honestly (below) made the loss routine enough to find. A bound that
+does not bound was hiding a correctness defect, not permitting excess memory; the
+slack was a lid, not a margin.
 
-- The bound is on bytes rather than items: `QUEUE_BYTES` is 4 × `CHUNK` =
-  256 KiB, the number the README published, now a number something enforces.
-- The charge is a guard that travels with the bytes through the carrier's
-  channel, so every path that drops them — a dead carrier's channel, a closed
-  stream, a rotation that never served them — gives the room back instead of
-  parking the stream task for good.
-- **The README row was wrong, not merely imprecise.** It read "Inbound `DATA`
-  queued per stream … (`STREAM_QUEUE`)": the direction was the other one — this
-  is the outbound queue a fast origin fills — and `STREAM_QUEUE` is the
-  WebTransport writer queue (4 × 16 KiB), which has a row of its own. The row now
-  says which queue it is, which constant it is, and where the charge starts.
-- The carrier's channel depth is unchanged at 128 messages. Depth was never the
-  bound: it is the carrier's outbound ceiling, and shrinking it would have hidden
-  the accounting rather than fixed it.
-- No wire change: no frame, field, code or vector. `tests/vectors.json` is
-  untouched.
+**Who this release changes behaviour for.** An operator who configured nothing
+gets what they had; an operator who sets `--allow-hosts` now gets it enforced.
+Both halves were measured on the built 0.1.6 against a byte-echoing origin on
+loopback rather than asserted: started with no destination policy, a `CONNECT` to
+a name and to an address literal both went through (`served: "probe"`) and the
+startup line reads "no host allowlist: this relay carries any public host on an
+allowed port (an open proxy)"; started with `--allow-hosts=allowed.example`, the
+same `CONNECT` is refused `RESET`/`BLOCKED_BY_POLICY` with the reason `host not in
+allow-hosts`; started with `--allow-hosts=localhost` it is served again, so the
+refusal is the list and not a relay that stopped serving. **No other change in
+this release moves a default for anyone who configured nothing** — the destination
+port allowlist is still 443 and 80, the policy card is still off unless
+`--policy-port` is given, the client address is still the peer's unless
+`--trusted-proxy` names a proxy, and the caps and retention numbers are the ones
+the README already published.
 
-**Bytes a dead carrier's channel never dispatched are replayed, not skipped.**
-The charge travelling with the channel's bytes made a second, older hole visible:
-a message accepted by a channel whose carrier then died was lost, was never held
-in the stream's replay buffer, and a resume therefore numbered the bytes after it
-as if it had been delivered — the client kept reading and got the wrong stream
-for the rest of the transfer. `Conn::close` now drains what the channel still
-holds into the buffer before the carrier goes, so a resume replays it.
-`tests/stream_resume.rs`'s byte-identical test is red 6 times of 6 without that
-drain and green 6 times of 6 with it.
+### A dead carrier's channel no longer skips bytes
 
-`tests/queue_bound.rs` is the gate for the bound: 16 fast origins and a client
-that grants nothing, asserting what the session holds and how much of what the
-streams queued is still in a carrier's channel, with the process's own live
-allocation as the check on the counter. With the charge removed the same test
-reports 7,405,568 bytes held of 8 MiB — 7,208,960 of them undispatched in the
-channel — and a `RESET` naming the cap.
+`Conn::close` now drains what a carrier's channel still holds into the replay
+buffer before the carrier goes, so a resume replays those bytes instead of
+numbering the stream as if they had been delivered (§7.4,
+[posthouse#39](https://github.com/getwtp/posthouse/issues/39),
+[#47](https://github.com/getwtp/posthouse/pull/47)).
 
-## Unreleased — an identity that is the client, not the proxy
+- `tests/stream_resume.rs`'s byte-identical resume test fails **6 of 6** runs with
+  the drain removed and passes **6 of 6** with it. It reads green on the tree
+  before this release, which is what a defect looks like when a bound is holding
+  it shut.
+
+### A relay refuses the destinations it was not asked to serve
+
+**A host allowlist, so a public deployment names the origins it serves instead of
+carrying every origin a peer asks for.** That is the architectural answer to
+abuse: the relay refuses a destination it was never asked to serve, at `CONNECT`,
+before a resolver or a socket is touched — not a promise about who uses it.
+
+- `--allow-hosts=a.example,sub.b.example` (or `--allow-hosts-file=FILE`), and
+  `--deny-hosts`/`--deny-hosts-file`. Entries match as a suffix on a **label
+  boundary**, so `example.com` admits `example.com` and `sub.example.com` and
+  never `notexample.com`; matching is case-insensitive, one trailing dot is
+  tolerated, and `*.example.com` admits subdomains without the apex.
+- The denylist wins wherever both lists match. The name is judged even when the
+  `CONNECT` carries an `ip` option, and an allowlist refuses an address literal
+  because there is no name to match — so neither is a way around the list.
+- A refusal is `RESET`/`BLOCKED_BY_POLICY` with a `reason` naming the list
+  (`host not in allow-hosts`, `blocked by deny-hosts`), the stream and not the
+  session, exactly as the port policy refuses (§6.4).
+- One line on stderr per refused destination: the name as asked, escaped and
+  capped so a peer cannot forge a log line, the port and the list.
+- **An empty allowlist is the relay this release upgrades from** — any public
+  host on an allowed port — and the startup line says so in those words. A demo
+  runs that; a deployment meant to serve the public runs the flag, and the
+  opening paragraph above records both behaviours measured on the built binary.
+- An entry that cannot be read stops the relay (exit 2) instead of being
+  skipped, and a list given both inline and from a file is an error, not a
+  union: a policy typo must never start a relay with a wider list than the
+  operator wrote.
+
+The same policy is in the Node reference relay (`allowHosts`/`denyHosts`,
+`--allow-hosts`/`--deny-hosts`). It is proven through the wire on this relay's own
+listener; the cross-relay parity cell in `test/interop.mjs` is wired but does not
+run yet — it skips, naming the wayfarer pin, until v1.3.0, because the pinned
+release predates §13.
+
+`tests/host_policy.rs` asserts every refusal through the wire — the code, the
+reason, and a session still answering `PING` — and every admission by bytes
+echoed from a real origin. The contract's wording is draft 02 §6.3, §6.4 and
+§13 (getwtp/wayfarer). No wire change: no frame, field, code or vector moves.
+
+### A stream's queued bytes are charged where they are queued
+
+`QUEUE_BYTES` is 4 × `CHUNK` = **256 KiB per stream** — one stream receive
+window, the number the README already published, now a number something enforces.
+The charge starts where the bytes leave the stream task and travels with them,
+released on drop wherever they stop (written, dropped with a closed stream, or
+dropped with a dead carrier's channel), and a resume's replay is charged to the
+same bound, so a resume cannot put more in a queue than a producer could. Before
+this release the counter was raised when a carrier moved a chunk out of its
+channel, and the 128-message channel in front of that step was uncounted: measured
+at the wire, **16 streams queued 7,405,568 bytes against a 4,194,304-byte bound,
+7,208,960 of them in the channel and in no carrier's queue**, and a client that
+granted nothing reached the session's retention cap that way. After it, the same
+shape holds exactly 4,194,304 bytes and reaches no cap. `tests/queue_bound.rs` is
+the gate: 16 unpaced origins and a non-crediting client, asserting what the
+session holds and how much of what the streams queued is still in a carrier's
+channel, with the process's own live allocation as the check on the counter.
+
+**What it costs:** nothing this release can measure. Against the previous tree,
+interleaved on one box — six passes at 256 MiB and 1 GiB, ratios 0.96–1.07
+flipping with the machine, every range overlapping its pair. The limit is part of
+the claim: loopback, no RTT, a Node client that saturates at ~300 MiB/s before
+queue depth matters. A long-fat path that needs more than one queue in flight is
+not in that measurement and is not promised here.
+
+### A policy card a stranger can check
+
+**The deployment's posture, published at a URL nobody needs an account for.**
+The threat model answers what the software is capable of; it cannot answer what a
+*specific* deployment does. `GET /policy` on its own listener does: the ports, the
+destination names, every cap, the retention, whether refused destinations are
+logged, and the operator's abuse address — assembled from the configuration the
+relay enforces, not from prose.
+
+- `--policy-port=8788` turns the card on; `--policy-host` defaults to
+  `127.0.0.1`, so publishing it is deliberate. `GET`/`HEAD /policy` only;
+  everything else is `404`/`405`, there is no authentication, and no path shares
+  a socket with the carrier listener.
+- **Unset is not off.** Every value carries a `source` (`default`, `configured`,
+  `unset`), and a member the operator never set is published as `"unset"` rather
+  than a fabricated default, so a reader can tell a choice from an absence.
+- `--policy-file` carries only what the software cannot know: the operator's
+  name, abuse address and notes, and how long their own log is kept. An absent
+  member is `unset`; a file that cannot be parsed stops the relay (exit 2).
+- `--log-destinations=on|off` controls the one line per refused destination;
+  the flag wins over the file whichever order they appear in.
+- The card is built once at startup and holds nothing per-connection: no source
+  address, destination, token, counter or uptime. A policy port that cannot bind
+  **fails startup** instead of running without its card.
+- No wire change: no frame, field, code or vector moves. The contract and the
+  JSON Schema are
+  [docs/design/009-policy-card.md](https://github.com/getwtp/wayfarer/blob/main/docs/design/009-policy-card.md).
+
+`tests/policy.rs` validates the documented schema, the unset/off distinction, the
+endpoint (JSON, HTML, `HEAD`, `405`, and `404` on every path that could report
+connection state), that a live connection changes nothing, that a taken policy
+port exits 2, and both command-line orders of the flag and the file. The same
+surface is in the Node reference relay, held to the same schema.
+
+### The client's address, not the proxy's
 
 **`session.ip` is now the client's address when the deployment says which peer is
 the proxy.** The relay's only identity is the address a carrier is attributed to:
 a session token is bound to it, and every per-address limit counts it. That
-address was the TCP peer, and the documented deployment puts a TLS-terminating
-proxy in front (`README.md`, "Running a public endpoint") — **measured on the live
-relay on 2026-12-18**: every internet client arrived as `10.60.1.2`, the host's
-Caddy. So the 32-carrier cap was a ceiling on the whole deployment, a token was
+address used to be the TCP peer, and the documented deployment puts a
+TLS-terminating proxy in front (`README.md`, "Running a public endpoint") —
+**measured on the live relay on 2026-12-18**: every internet client arrived as
+`10.60.1.2`, the host's Caddy. So the 32-carrier cap was a ceiling on the whole deployment, a token was
 bound to an address shared with every other visitor, and per-address identity
 distinguished nobody. Every quota in the accounts design rests on this.
 
@@ -94,13 +189,14 @@ identity and a second session is a different one. `test/spoof-live.mjs` is the
 outside half: it sends forged `x-forwarded-for` and `cf-connecting-ip` through the
 live deployment and prints what to read on the host. It is not part of CI.
 
-## Unreleased — a command line that is refused instead of sampled
+### A command line that is refused instead of sampled
 
-**A mistyped flag now stops the relay instead of changing it.** `main` read the
-`--name=value` flags it knew and dropped everything else, so `--allow-host` (one
-character short of `--allow-hosts`) started an **open proxy that looked
-configured**, and `--polciy-port` served no policy card while the operator
-believed it did. `--help` did not print usage either: it started a relay.
+**A mistyped flag now stops the relay instead of changing it.** Before this
+release the relay read the `--name=value` flags it knew and dropped everything
+else, so `--allow-host` (one character short of `--allow-hosts`) started an
+**open proxy that looked configured**, and `--polciy-port` served no policy card
+while the operator believed it did. `--help` did not print usage either: it
+started a relay.
 
 - The whole vocabulary is one table in `src/cli.rs`. An argument that is not in
   it, a flag given no value, a value on a flag that takes none, a repeated flag
@@ -127,78 +223,37 @@ stderr — the defect was that a real process started — plus one accepted comm
 line held to the startup line, and a 10 s deadline so a relay that did start
 fails the case instead of hanging it.
 
-## Unreleased — a policy card a stranger can check
+### What did not change
 
-**The deployment's posture, published at a URL nobody needs an account for.**
-The threat model answers what the software is capable of; it cannot answer what a
-*specific* deployment does. `GET /policy` on its own listener does: the ports, the
-destination names, every cap, the retention, whether refused destinations are
-logged, and the operator's abuse address — assembled from the configuration the
-relay enforces, not from prose.
+No wire change in any of these: no frame, field, code or vector moves, and
+`tests/vectors.json` is untouched. No new dependency. The carrier's channel depth
+is still 128 messages — depth was never the per-stream bound, and shrinking it
+would have hidden the accounting rather than fixed it; what changed is that the
+charge now covers the channel. Throughput against the previous release is inside
+the noise of the case measured, as said beside the bound above.
 
-- `--policy-port=8788` turns the card on; `--policy-host` defaults to
-  `127.0.0.1`, so publishing it is deliberate. `GET`/`HEAD /policy` only;
-  everything else is `404`/`405`, there is no authentication, and no path shares
-  a socket with the carrier listener.
-- **Unset is not off.** Every value carries a `source` (`default`, `configured`,
-  `unset`), and a member the operator never set is published as `"unset"` rather
-  than a fabricated default, so a reader can tell a choice from an absence.
-- `--policy-file` carries only what the software cannot know: the operator's
-  name, abuse address and notes, and how long their own log is kept. An absent
-  member is `unset`; a file that cannot be parsed stops the relay (exit 2).
-- `--log-destinations=on|off` controls the one line per refused destination;
-  the flag wins over the file whichever order they appear in.
-- The card is built once at startup and holds nothing per-connection: no source
-  address, destination, token, counter or uptime. A policy port that cannot bind
-  **fails startup** instead of running without its card.
-- No wire change: no frame, field, code or vector moves. The contract and the
-  JSON Schema are
-  [docs/design/009-policy-card.md](https://github.com/getwtp/wayfarer/blob/main/docs/design/009-policy-card.md).
+### Does not contain
 
-`tests/policy.rs` validates the documented schema, the unset/off distinction, the
-endpoint (JSON, HTML, `HEAD`, `405`, and `404` on every path that could report
-connection state), that a live connection changes nothing, that a taken policy
-port exits 2, and both command-line orders of the flag and the file. The same
-surface is in the Node reference relay, held to the same schema.
+- **The long-fat-path envelope.** The throughput measurement above has no emulated
+  delay or loss, so it says nothing about a path whose window needs more than one
+  queue in flight; `bench/coupling-wt.mjs` here and `bench.mjs` in getwtp/wayfarer
+  are the instruments that add them.
+- **Anything touching admission.**
+  [posthouse#16](https://github.com/getwtp/posthouse/issues/16) still reproduces
+  on this release unchanged — 96.7 / 99.0 / 102.5 ms p50 and 100.5 / — / 134.1 ms
+  p99 at 16 carriers, one core, 0 of 20 probes failed — because it is a rotation
+  and QUIC-endpoint mechanism and not a queue bound. A reader who sees "queue" in
+  both should not assume this release moves it.
+- **The cross-relay policy parity cell.** It is wired and skips until the wayfarer
+  pin reaches v1.3.0, as the destination-policy section says in its own words.
 
-## Unreleased — a relay that refuses destinations it was not asked to serve
-
-**A host allowlist, so a public deployment names the origins it serves instead of
-carrying every origin a peer asks for.** That is the architectural answer to
-abuse: the relay refuses a destination it was never asked to serve, at `CONNECT`,
-before a resolver or a socket is touched — not a promise about who uses it.
-
-- `--allow-hosts=a.example,sub.b.example` (or `--allow-hosts-file=FILE`), and
-  `--deny-hosts`/`--deny-hosts-file`. Entries match as a suffix on a **label
-  boundary**, so `example.com` admits `example.com` and `sub.example.com` and
-  never `notexample.com`; matching is case-insensitive, one trailing dot is
-  tolerated, and `*.example.com` admits subdomains without the apex.
-- The denylist wins wherever both lists match. The name is judged even when the
-  `CONNECT` carries an `ip` option, and an allowlist refuses an address literal
-  because there is no name to match — so neither is a way around the list.
-- A refusal is `RESET`/`BLOCKED_BY_POLICY` with a `reason` naming the list
-  (`host not in allow-hosts`, `blocked by deny-hosts`), the stream and not the
-  session, exactly as the port policy refuses (§6.4).
-- One line on stderr per refused destination: the name as asked, escaped and
-  capped so a peer cannot forge a log line, the port and the list.
-- **An empty allowlist is today's relay** — any public host on an allowed port —
-  and the startup line says so in those words. A demo runs that; a deployment
-  meant to serve the public runs the flag.
-- An entry that cannot be read stops the relay (exit 2) instead of being
-  skipped, and a list given both inline and from a file is an error, not a
-  union: a policy typo must never start a relay with a wider list than the
-  operator wrote.
-
-The same policy is in the Node reference relay (`allowHosts`/`denyHosts`,
-`--allow-hosts`/`--deny-hosts`). It is proven through the wire on this relay's own
-listener; the cross-relay parity cell in `test/interop.mjs` is wired but does not
-run yet — it skips, naming the wayfarer pin, until v1.3.0, because the pinned
-release predates §13.
-
-`tests/host_policy.rs` asserts every refusal through the wire — the code, the
-reason, and a session still answering `PING` — and every admission by bytes
-echoed from a real origin. The contract's wording is draft 02 §6.3, §6.4 and
-§13 (getwtp/wayfarer). No wire change: no frame, field, code or vector moves.
+Two existing tests changed shape, and one of them had been green for the wrong
+reason: `tests/resume_retention.rs`'s "quiet" stream retained nothing only because
+its neighbour was starving the dispatch loop through the same channel, so the
+number it asserted was real and its cause was not. It now has an origin that says
+one burst and then echoes. `tests/stream_resume.rs`'s session-cap test moved its
+cap from 2 MiB to 1 MiB because eight streams can no longer reach 2 MiB. Every
+assertion in both is unchanged.
 
 ## 0.1.5 — a resumed window that cannot double
 
