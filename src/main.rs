@@ -12,6 +12,14 @@ use std::time::Duration;
 
 use posthouse::webtransport;
 
+/// A policy the relay cannot honour stops it, rather than being skipped: a
+/// relay that started with a list other than the one asked for is the failure
+/// this exists to prevent.
+fn die(message: &str) -> ! {
+    eprintln!("posthouse: {message}");
+    std::process::exit(2);
+}
+
 #[cfg(feature = "alloc-stats")]
 #[global_allocator]
 static ALLOCATOR: posthouse::alloc::Counting = posthouse::alloc::Counting;
@@ -29,6 +37,26 @@ fn main() {
     };
     let has = |name: &str| args.iter().any(|a| a == &format!("--{name}"));
 
+    // A list from `--name=a,b` or from `--name-file` (one per line, `#` starts
+    // a comment). Two sources for one list is a mistake, not a union, and every
+    // entry is checked before the relay starts: a policy typo that quietly
+    // widened the list would be a policy the operator did not ask for.
+    let entries = |name: &str| -> Vec<String> {
+        let inline = flag(name).map(|value| posthouse::host::split_list(&value));
+        let from_file = flag(&format!("{name}-file")).map(|path| {
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|err| die(&format!("--{name}-file={path}: {err}")));
+            posthouse::host::split_list(&text)
+        });
+        match (inline, from_file) {
+            (Some(_), Some(_)) => die(&format!(
+                "--{name} and --{name}-file are one list: pass one"
+            )),
+            (Some(list), None) | (None, Some(list)) => list,
+            (None, None) => Vec::new(),
+        }
+    };
+
     let mut cfg = Config::default();
     if has("allow-private") {
         cfg.allow_private = true;
@@ -40,6 +68,24 @@ fn main() {
             Some(ports.split(',').filter_map(|p| p.parse().ok()).collect())
         };
     }
+    // §6.3, §13: which destinations this relay serves by name. Absent, it
+    // serves any public host on an allowed port, and the line below says so —
+    // an operator who forgot the flag must not have to infer it. `any` is the
+    // explicit spelling of that, the way `--ports=any` is.
+    let any_hosts = |name: &str| flag(name).is_some_and(|v| v.trim().eq_ignore_ascii_case("any"));
+    if any_hosts("deny-hosts") {
+        die("--deny-hosts=any would deny every destination: run no relay instead");
+    }
+    let allow_entries = if any_hosts("allow-hosts") {
+        Vec::new()
+    } else {
+        entries("allow-hosts")
+    };
+    let deny_entries = entries("deny-hosts");
+    cfg.hosts = match posthouse::host::HostPolicy::new(&allow_entries, &deny_entries) {
+        Ok(policy) => policy,
+        Err(err) => die(&err),
+    };
     if let Some(value) = flag("max-streams").and_then(|v| v.parse().ok()) {
         cfg.max_streams = value;
     }
@@ -150,6 +196,21 @@ fn main() {
             cfg.udp_out_rate,
             cfg.udp_idle_timeout.as_millis()
         );
+        // §13: the host policy is stated, never inferred. An operator who left
+        // the list off is running an open proxy, and this is the line that
+        // tells them so.
+        if cfg.hosts.is_open() {
+            println!(
+                "posthouse policy allow_hosts=any deny_hosts={} — no host allowlist: this relay carries any public host on an allowed port (an open proxy)",
+                cfg.hosts.deny_len()
+            );
+        } else {
+            println!(
+                "posthouse policy allow_hosts={} deny_hosts={}",
+                allow_entries.join(","),
+                cfg.hosts.deny_len()
+            );
+        }
 
         #[cfg(feature = "alloc-stats")]
         tokio::spawn(async {
