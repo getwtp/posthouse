@@ -35,6 +35,56 @@ pub const SESSION_RETAINED_CAP: usize = 96 * 1024 * 1024;
 /// queued ahead of it. Measured in `bench/README.md`.
 pub const BURST_BYTES: usize = 1 << 20;
 
+/// The numbers one `quota_class` name stands for (accounts-and-quotas.md §1,
+/// §3). A ticket carries the *name* and this relay owns the numbers, so a client
+/// that edited a number inside its own signed ticket would still be admitted
+/// under the numbers below: the signature protects what was signed, and what was
+/// signed is a name.
+///
+/// `anonymous` is not here because it is not a class this relay serves — a
+/// ticket naming it is refused, and so is a session that presents none, which
+/// stays today's relay until open signup turns that into a refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuotaClass {
+    pub name: &'static str,
+    /// Carriers one account may hold at once, across every session it has —
+    /// this is what an account buys instead of an address, and on a deployment
+    /// behind a proxy it is the only per-client limit that is not the sum of the
+    /// internet's.
+    pub carriers: usize,
+    /// Streams one carrier of this class may hold at once. A carrier announces
+    /// this in `HELLO` and enforces it, so the class's number reaches `CONNECT`
+    /// without a second config path.
+    pub streams: u32,
+    /// Inbound bytes one session of this class may move before `THROTTLED`.
+    /// This is the mandatory wall of §3: the relay owns it, so one session run
+    /// flat out hits it inside one ticket TTL, and the daily rollup is later.
+    pub session_bytes: u64,
+}
+
+/// Every class this binary knows, and the only names a ticket may carry. The
+/// classes are code rather than flags because they are a product decision that
+/// the policy card then publishes; `paid` is absent until there is a paid
+/// traffic, and a name this table does not hold is refused rather than
+/// defaulted.
+pub const QUOTA_CLASSES: &[QuotaClass] = &[
+    // accounts-and-quotas.md §1: "free (2 carriers, 8 concurrent streams,
+    // 128 MiB/day, 512 MiB/session)". The daily figure is the front's ledger
+    // (§3) and is not enforced here; the two that are, are.
+    QuotaClass {
+        name: "free",
+        carriers: 2,
+        streams: 8,
+        session_bytes: 512 * 1024 * 1024,
+    },
+];
+
+/// The class a ticket's name means, or `None` for a name this relay does not
+/// serve.
+pub fn quota_class(name: &str) -> Option<&'static QuotaClass> {
+    QUOTA_CLASSES.iter().find(|class| class.name == name)
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// Destination ports a `CONNECT` may name. `None` allows every port.
@@ -142,6 +192,10 @@ pub struct Config {
     /// Which policy values the operator configured, so the card can publish a
     /// default as a default rather than as a decision.
     pub sources: crate::policy::Sources,
+    /// The keys a `HELLO` token's account ticket is signed with, from
+    /// `--ticket-key` (accounts-and-quotas.md §1). Empty is today's relay: the
+    /// `token` field is never read and every session is unauthenticated.
+    pub tickets: crate::ticket::Tickets,
 }
 
 impl Default for Config {
@@ -203,6 +257,7 @@ impl Default for Config {
             declaration: crate::policy::Declaration::default(),
             log_destinations: true,
             sources: crate::policy::Sources::default(),
+            tickets: crate::ticket::Tickets::new(),
         }
     }
 }

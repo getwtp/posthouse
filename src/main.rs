@@ -141,6 +141,26 @@ fn main() {
     // the peers whose forwarded client address this relay believes. Absent, the
     // peer is the client, which behind a TLS proxy is one bucket for the world.
     cfg.trusted_proxies = opts.nets("trusted-proxy");
+    // §1: the account ticket this relay verifies locally. Absent, the `HELLO`
+    // token field is not read at all — the relay a client meets today — and the
+    // card says so. A key file that cannot be read, is short, or is readable by
+    // another account stops the relay: a deployment that believes it verifies
+    // and does not is worse than one that never tried.
+    let key_files = opts.key_files("ticket-key");
+    // A kid given twice is a rotation the operator has already got wrong, and it
+    // is answered before any file is read so the message names that and not
+    // whichever file happens to be short.
+    for (index, (kid, _)) in key_files.iter().enumerate() {
+        if key_files[..index].iter().any(|(seen, _)| seen == kid) {
+            die(&format!(
+                "--ticket-key={kid}: that kid is given more than once"
+            ));
+        }
+    }
+    for (kid, path) in key_files {
+        let key = posthouse::ticket::Key::read(kid, path).unwrap_or_else(|err| die(&err));
+        cfg.tickets.push(key);
+    }
     // A3's policy knobs, so the gate can drive the bounds instead of trusting
     // them: the UDP port allowlist, the accepted datagram size, the association
     // cap, the rates and the idle timeout.
@@ -186,6 +206,7 @@ fn main() {
         || opts.present("deny-hosts-file");
     cfg.sources.private_ranges = opts.present("allow-private");
     cfg.sources.trusted_proxies = opts.present("trusted-proxy");
+    cfg.sources.ticket_keys = opts.present("ticket-key");
     cfg.sources.connections_per_ip = opts.present("max-conn-per-ip");
     cfg.sources.streams_per_carrier = opts.present("max-streams");
     cfg.sources.session_grace_ms = opts.present("grace-ms");

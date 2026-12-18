@@ -40,6 +40,9 @@ enum Kind {
     /// `--name=ADDR|ADDR/BITS`, an address or a block. Repeatable: a trust
     /// list is a set, and one deployment can sit behind more than one proxy.
     AddrNet,
+    /// `--name=KID:PATH`, a key name and the file its bytes are in. Repeatable:
+    /// two keys at once is how a rotation is a deploy rather than a flag day.
+    KeyFile,
 }
 
 impl Kind {
@@ -55,13 +58,14 @@ impl Kind {
             Kind::Ports => "any, or a comma-separated list of port numbers",
             Kind::Addr => "an IPv4 or IPv6 address",
             Kind::AddrNet => "an address or address/prefix, e.g. 10.60.1.2 or 10.60.0.0/16",
+            Kind::KeyFile => "a kid and a file path, e.g. k1:/etc/posthouse/ticket.key",
         }
     }
 
     /// Whether the flag may be given more than once and mean a set. Every other
     /// flag given twice is a mistake (§ the module docs), so this is opt-in.
     fn repeatable(self) -> bool {
-        matches!(self, Kind::AddrNet)
+        matches!(self, Kind::AddrNet | Kind::KeyFile)
     }
 
     /// The spelling shown in the usage list.
@@ -74,6 +78,7 @@ impl Kind {
             Kind::Ports => format!("--{name}=any|PORT,..."),
             Kind::Addr => format!("--{name}=ADDR"),
             Kind::AddrNet => format!("--{name}=ADDR[/BITS]"),
+            Kind::KeyFile => format!("--{name}=KID:FILE"),
             _ => format!("--{name}=N"),
         }
     }
@@ -176,6 +181,11 @@ const FLAGS: &[Flag] = &[
         name: "trusted-proxy",
         kind: Kind::AddrNet,
         help: "peer whose forwarded client address is believed; repeatable (default none)",
+    },
+    Flag {
+        name: "ticket-key",
+        kind: Kind::KeyFile,
+        help: "account-ticket key as KID:FILE, 0600; repeatable (default none)",
     },
     Flag {
         name: "udp-ports",
@@ -342,6 +352,11 @@ enum Stored {
     Ports(Option<Vec<u16>>),
     Switch(bool),
     Net(Net),
+    /// A named key file: the kid a ticket may name, and where the bytes are.
+    KeyFile {
+        kid: String,
+        path: String,
+    },
 }
 
 impl Options {
@@ -395,6 +410,19 @@ impl Options {
             .iter()
             .filter_map(|(seen, value)| match value {
                 Stored::Net(net) if *seen == name => Some(*net),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every entry of a repeatable key flag, in the order given.
+    pub fn key_files(&self, name: &str) -> Vec<(&str, &str)> {
+        self.values
+            .iter()
+            .filter_map(|(seen, value)| match value {
+                Stored::KeyFile { kid, path } if *seen == name => {
+                    Some((kid.as_str(), path.as_str()))
+                }
                 _ => None,
             })
             .collect()
@@ -463,6 +491,15 @@ fn store(kind: Kind, flag: &'static str, value: &str) -> Result<Stored, Failure>
             }
         }
         Kind::AddrNet => Net::parse(value).map(Stored::Net).map_err(|_| bad()),
+        // Split at the first colon, so a Windows path's own `C:` stays in the
+        // path rather than being read as part of the kid.
+        Kind::KeyFile => match value.split_once(':') {
+            Some((kid, path)) if !kid.is_empty() && !path.is_empty() => Ok(Stored::KeyFile {
+                kid: kid.to_string(),
+                path: path.to_string(),
+            }),
+            _ => Err(bad()),
+        },
         Kind::Addr => {
             if format!("{value}:0").parse::<SocketAddr>().is_ok() {
                 Ok(Stored::Text(value.to_string()))
@@ -517,6 +554,7 @@ mod tests {
                 Kind::Ports => "any",
                 Kind::Addr => "127.0.0.1",
                 Kind::AddrNet => "10.60.1.2",
+                Kind::KeyFile => "k1:/etc/posthouse/ticket.key",
                 Kind::List | Kind::File => "x",
                 _ => "1",
             };

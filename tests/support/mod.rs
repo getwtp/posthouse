@@ -9,7 +9,7 @@
 
 #![allow(dead_code)]
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -126,6 +126,50 @@ impl Carrier {
         self.hello_with(token, caps, 262_144, 8_388_608).await
     }
 
+    /// The same `HELLO` with an account ticket in the `token` field
+    /// (accounts-and-quotas.md §1): a slot draft 01 §4.1 has always had, written
+    /// empty by every client before accounts and read by no relay.
+    pub async fn hello_ticket(&mut self, token: &[u8], ticket: &str, caps: &[Cap]) -> Hello {
+        self.offer(token, ticket.as_bytes(), caps, 262_144, 8_388_608)
+            .await
+    }
+
+    /// Sends a `HELLO` that offers `ticket` and returns whatever came back. A
+    /// refusal is an `ERROR` and never a `HELLO`, so a test that expects one
+    /// reads the frames rather than a decoded greeting.
+    pub async fn offer_raw(&mut self, ticket: &str, caps: &[Cap]) -> Vec<Frame> {
+        let mut offer = Hello::v2(caps.to_vec());
+        offer.token = ticket.as_bytes().to_vec();
+        self.send(&codec::hello(&offer, Encoding::V1).expect("encode hello"))
+            .await;
+        self.read().await
+    }
+
+    /// A carrier from a chosen local address, so a test can be two peers with
+    /// two addresses — which is what a per-account cap has to be told apart
+    /// from a per-address one by (§1, §3 of the accounts design).
+    pub async fn open_from(relay: SocketAddr, local: IpAddr) -> Carrier {
+        let socket = tokio::net::TcpSocket::new_v4().expect("tcp socket");
+        socket
+            .bind(SocketAddr::new(local, 0))
+            .unwrap_or_else(|err| panic!("bind {local}: {err}"));
+        let stream = socket.connect(relay).await.expect("carrier connect");
+        let url = format!("ws://{relay}");
+        let mut request = url.into_client_request().expect("request");
+        request.headers_mut().insert(
+            "sec-websocket-protocol",
+            "wayfarer-transport".parse().unwrap(),
+        );
+        let (ws, _) = tokio_tungstenite::client_async(request, MaybeTlsStream::Plain(stream))
+            .await
+            .expect("websocket carrier");
+        Carrier {
+            ws,
+            greeted: false,
+            version: 0,
+        }
+    }
+
     /// The same `HELLO` with this carrier's own windows, so a test can give a
     /// recovery carrier a stream window the lost one never had (§7.4, §9.4).
     pub async fn hello_with(
@@ -135,7 +179,20 @@ impl Carrier {
         stream_window: u32,
         session_window: u32,
     ) -> Hello {
+        self.offer(token, &[], caps, stream_window, session_window)
+            .await
+    }
+
+    async fn offer(
+        &mut self,
+        token: &[u8],
+        ticket: &[u8],
+        caps: &[Cap],
+        stream_window: u32,
+        session_window: u32,
+    ) -> Hello {
         let mut offer = Hello::v2(caps.to_vec());
+        offer.token = ticket.to_vec();
         offer.session = token.to_vec();
         offer.init_stream_window = stream_window;
         offer.init_session_window = session_window;

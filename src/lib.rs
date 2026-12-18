@@ -38,6 +38,7 @@ pub mod route;
 pub mod sched;
 pub mod server;
 pub mod session;
+pub mod ticket;
 pub mod udp;
 pub mod webtransport;
 pub mod window;

@@ -124,6 +124,8 @@ one, what it buys, and what happens without it:
 | `getrandom` | 16-byte session tokens from the OS CSPRNG (§8.4). | `/dev/urandom` on unix, `RtlGenRandom` on Windows. If randomness fails, the relay sends no token and the next attach starts a fresh session (fail closed). |
 | `wtransport` 0.7 | The WebTransport-over-HTTP/3 server: QUIC (through `quinn` 0.11), the HTTP/3 CONNECT upgrade, WebTransport stream headers and capsules, and the TLS 1.3 identity. It is the only reason there is a QUIC carrier at all — writing HTTP/3 in this crate would be a second protocol implementation, which `AGENTS.md` rule 3 forbids. | Ship the WebSocket carrier alone and keep `carrier = 3` unadvertised: the plan's own risk note says a capability that does not work stays off rather than being faked over TCP. A hand-rolled `quinn` + `h3` + `h3-webtransport` stack is the middle road, and it was rejected as three dependencies doing what one crate does, each with its own draft-version skew. |
 
+| `hmac` 0.13 + `sha2` 0.11 | The account ticket's signature (accounts-and-quotas.md §1): HMAC-SHA256 over the fields before the signature, checked once per carrier in admission. `sha2` is already in the graph — `wtransport` links it for its certificate hashing — so the only new crate is `hmac`, which is the MAC construction `wtls` also uses. | The front verifies instead of the relay, which puts another service on the admission path and turns a relay that cannot reach it into an outage; or a hand-written HMAC, which is 40 lines of constant-time code that nobody should write twice. A keyed hash that is not this one would not be the format the front mints. |
+
 `serde_json` is on the policy card's path, not the data path: it serialises the
 card and parses `--policy-file`. It was already a dev-dependency (the vectors
 suite reads `spec/vectors.json`), so the tree grows no new crate; every byte the
@@ -304,8 +306,9 @@ Flags: `--port`, `--host`, `--ports=443,80|any`, `--allow-private`,
 `--allow-hosts=a.example,b.example|any`, `--allow-hosts-file=FILE`,
 `--deny-hosts=LIST`, `--deny-hosts-file=FILE`, `--max-streams`, `--idle-ms`,
 `--grace-ms`, `--max-conn-per-ip`, `--threads`, `--wt-port`, `--wt-cert`,
-`--wt-key`, `--trusted-proxy=ADDR[/BITS]` (repeatable), `--policy-port`,
-`--policy-host`, `--policy-file`, `--log-destinations=on|off`. `--help` prints
+`--wt-key`, `--trusted-proxy=ADDR[/BITS]` (repeatable), `--ticket-key=KID:FILE`
+(repeatable), `--policy-port`, `--policy-host`, `--policy-file`,
+`--log-destinations=on|off`. `--help` prints
 the list and exits 0. A list file
 is one entry per line, commas allowed, `#` starts a comment; an entry this build
 cannot read stops the relay (exit 2) rather than starting it with a list other
@@ -417,12 +420,69 @@ names the peers whose forwarded address is believed:
 - A WebTransport carrier is UDP and carries no HTTP headers: its identity is the
   QUIC peer, and a proxy in front of the WebSocket carrier does not forward it.
 
+## Account tickets
+
+An account is a ticket a front signs and this relay verifies, with no database on
+the relay and no callout on the admission path (accounts-and-quotas.md §1). It
+travels in the `HELLO` `token` field — a slot draft 01 §4.1 already has, which
+every client wrote empty before this — so a peer that sends nothing behaves
+exactly as it did: no new frame, no new field, no change to admission order.
+
+```
+v1.<kid>.<account_id>.<quota_class>.<exp_unix>.<base64url(hmac_sha256(key, fields-before-signature))>
+```
+
+```sh
+printf %s "$(openssl rand -base64 32)" > /etc/posthouse/ticket.key
+chmod 600 /etc/posthouse/ticket.key
+posthouse --ticket-key=k1:/etc/posthouse/ticket.key --policy-port=8082 ...
+```
+
+- **Keys.** `--ticket-key=KID:FILE` is repeatable, and a file that is readable or
+  writable by another account, is not a file, or is shorter than 32 bytes stops
+  the relay before it binds. The same kid given twice stops it too. Two keys at
+  once on purpose: a rotation is a deploy of the front, then a deploy of the
+  relay once no ticket names the old kid, not a flag day.
+- **Verification is stateless**: the signature over every field before it, the
+  expiry (`exp` is a unix second; the second it names is already expired), and a
+  `kid` this relay holds. A ticket that fails any of those is **not an error**:
+  it is the fresh, unauthenticated session a bad session token gets, answered
+  with a normal `HELLO`, because a refusal that said which check failed would
+  tell a forger which guess was closest.
+- **`quota_class` is a name, never a number.** The numbers live in
+  `src/config.rs` and are published on the card, so a client that edited a number
+  inside its own signed ticket would still be admitted under this relay's:
+
+  | Class | Carriers per account | Streams per carrier | Session inbound bytes |
+  |---|---|---|---|
+  | `free` | 2 | 8 | 512 MiB |
+
+  A name this build does not hold (`paid` until there is paid traffic, or a typo)
+  is refused rather than defaulted.
+- **What a verified ticket binds.** The session carries the account id and the
+  class's numbers for its whole life: its `session_byte_limit` is the class's,
+  and the streams each carrier may hold is the class's, announced in `HELLO` and
+  enforced at `CONNECT`. Live carriers are counted **per account**, across every
+  address the account uses, and the class's number is the cap — on a deployment
+  behind a proxy, where one address is the whole internet, this is the only
+  per-client limit with a meaning. A carrier that joins a session must present
+  the same account and class or none: a token moves a session forward, it does
+  not change who it is.
+- **No key means no reading.** Without `--ticket-key` the `token` field is never
+  opened, and the card says `tickets.verify: "off"` with `classes: null` — a
+  class table nobody enforces would read as a promise.
+- The daily byte budget and the 3-tickets-per-hour limit are the front's (§3); a
+  relay that cannot see the day cannot enforce it. The relay's own wall is the
+  per-session byte limit above, and the usage rollup back to the front is a later
+  change.
+
 ## The policy card
 
 A deployment's policy, published at a URL a stranger can fetch without an
 account: the ports, the destination names, every cap, which address a per-address
 limit counts (`client_address`: the peer, or the peers believed as proxies),
-the retention, whether refused destinations are logged, and the operator's abuse
+whether account tickets are verified and what each quota class's numbers are
+(`tickets`), the retention, whether refused destinations are logged, and the operator's abuse
 address. The contract
 and the schema are
 [docs/design/009-policy-card.md](https://github.com/getwtp/wayfarer/blob/main/docs/design/009-policy-card.md)

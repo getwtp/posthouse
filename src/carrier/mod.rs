@@ -335,6 +335,16 @@ impl Conn {
             ));
         }
         negotiate::check_caps(&hello.caps).map_err(Fatal::from)?;
+        // §1: the account ticket, if this peer presented one. A ticket that does
+        // not verify is not an error: it is the same fresh, unauthenticated
+        // session a bad session token gets, because an answer that said *why*
+        // would tell a forger which of its guesses was closest. A relay with no
+        // key configured never reads the field, so a peer that sends nothing
+        // behaves exactly as it did before accounts existed.
+        let account = self
+            .cfg
+            .tickets
+            .verify(&hello.token, crate::ticket::now_unix());
 
         let (tx, rx) = mpsc::channel(CARRIER_QUEUE);
         self.rx = rx;
@@ -350,6 +360,7 @@ impl Conn {
                 slot,
                 self.ip,
                 self.link.kind(),
+                account,
             )
             .map_err(Fatal::from)?;
         let token = if version >= VERSION_V2 {
@@ -376,8 +387,11 @@ impl Conn {
         };
 
         self.version = version;
+        // §1: a class's stream number is what this carrier enforces and what it
+        // announces, so a ticket cannot buy a wider carrier than its class.
+        let max_streams = session.streams_per_carrier();
         self.limits = Limits {
-            max_streams: hello.max_streams.min(self.cfg.max_streams),
+            max_streams: hello.max_streams.min(max_streams),
             init_stream_window: hello.init_stream_window.min(self.cfg.init_stream_window),
             max_frame: self.cfg.max_frame,
             accept_datagram,
@@ -398,7 +412,7 @@ impl Conn {
             version,
             session: token,
             token: Vec::new(),
-            max_streams: self.cfg.max_streams,
+            max_streams,
             init_stream_window: self.cfg.init_stream_window,
             init_session_window: self.cfg.init_session_window,
             max_frame: self.cfg.max_frame,
