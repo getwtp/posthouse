@@ -16,8 +16,8 @@ import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { P, TestClient, createRelay } from "./relay.mjs";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { P, TestClient, createRelay, RELAY_DIR } from "./relay.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BIN = (name) => {
@@ -80,10 +80,19 @@ async function echoOrigin() {
 const payload = (size) => Buffer.from(Array.from({ length: size }, (_, i) => (i * 131 + 7) & 0xff));
 
 const results = [];
+const skipped = [];
 function ok(name) {
   results.push(name);
   console.log(`ok  ${name}`);
 }
+
+// The Node relay this gate drives is the pinned wayfarer tag. The host policy
+// arrives there in getwtp/wayfarer#170, so until a tag carries it that parity
+// half cannot run: said out loud and counted as a skip, never as a pass. It
+// starts biting on the next pin without anyone editing this file.
+const pinnedHosts = await import(pathToFileURL(path.join(RELAY_DIR, "src", "hosts.mjs")).href).catch(
+  () => null,
+);
 
 const origin = await echoOrigin();
 const relay = await rustRelay(["--allow-private", "--ports=any", "--grace-ms=400"]);
@@ -272,7 +281,13 @@ try {
     strict.child.kill();
   }
 }
-{
+if (pinnedHosts === null) {
+  const pinned = process.env.WAYFARER ?? RELAY_DIR;
+  console.log(
+    `skip  Node relay: the pinned wayfarer relay (${pinned}) predates the host policy, which arrives in getwtp/wayfarer#170 — parity runs from the next pin`,
+  );
+  skipped.push("Node relay: the same three host-policy answers");
+} else {
   // The same three CONNECTs get the same three answers from the Node relay, so
   // the policy is one policy and not two ideas that agree by accident.
   const nodePolicy = createRelay({
@@ -350,5 +365,6 @@ try {
   }
 }
 
-console.log(`\n${results.length} interop checks passed`);
+console.log(`\n${results.length} interop checks passed${skipped.length ? `, ${skipped.length} skipped` : ""}`);
+for (const name of skipped) console.log(`skip  ${name}`);
 await sleep(50);
