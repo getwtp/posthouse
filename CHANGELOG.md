@@ -1,5 +1,52 @@
 # Changelog
 
+## Unreleased — a queue bound that is a bound on the queue
+
+**The per-stream queue is charged where a stream hands bytes over, not where a
+carrier finally dispatches them.** `Gate::room` admitted a producer below four
+queued items, and the counter it read was raised by the carrier when it moved a
+chunk out of its channel — and that channel holds `CARRIER_QUEUE` (128) messages
+no carrier has looked at. A fast origin feeding a client that never credited
+therefore kept handing bytes over while the counter still read zero: measured at
+the wire, 16 streams put 7,208,960 bytes into the channel and called it 4 MiB of
+queue, and the session's retention cap was reached by data no carrier had taken.
+The charge now starts at the hand-off and travels with the bytes
+(posthouse#39).
+
+- The bound is on bytes rather than items: `QUEUE_BYTES` is 4 × `CHUNK` =
+  256 KiB, the number the README published, now a number something enforces.
+- The charge is a guard that travels with the bytes through the carrier's
+  channel, so every path that drops them — a dead carrier's channel, a closed
+  stream, a rotation that never served them — gives the room back instead of
+  parking the stream task for good.
+- **The README row was wrong, not merely imprecise.** It read "Inbound `DATA`
+  queued per stream … (`STREAM_QUEUE`)": the direction was the other one — this
+  is the outbound queue a fast origin fills — and `STREAM_QUEUE` is the
+  WebTransport writer queue (4 × 16 KiB), which has a row of its own. The row now
+  says which queue it is, which constant it is, and where the charge starts.
+- The carrier's channel depth is unchanged at 128 messages. Depth was never the
+  bound: it is the carrier's outbound ceiling, and shrinking it would have hidden
+  the accounting rather than fixed it.
+- No wire change: no frame, field, code or vector. `tests/vectors.json` is
+  untouched.
+
+**Bytes a dead carrier's channel never dispatched are replayed, not skipped.**
+The charge travelling with the channel's bytes made a second, older hole visible:
+a message accepted by a channel whose carrier then died was lost, was never held
+in the stream's replay buffer, and a resume therefore numbered the bytes after it
+as if it had been delivered — the client kept reading and got the wrong stream
+for the rest of the transfer. `Conn::close` now drains what the channel still
+holds into the buffer before the carrier goes, so a resume replays it.
+`tests/stream_resume.rs`'s byte-identical test is red 6 times of 6 without that
+drain and green 6 times of 6 with it.
+
+`tests/queue_bound.rs` is the gate for the bound: 16 fast origins and a client
+that grants nothing, asserting what the session holds and how much of what the
+streams queued is still in a carrier's channel, with the process's own live
+allocation as the check on the counter. With the charge removed the same test
+reports 7,405,568 bytes held of 8 MiB — 7,208,960 of them undispatched in the
+channel — and a `RESET` naming the cap.
+
 ## Unreleased — an identity that is the client, not the proxy
 
 **`session.ip` is now the client's address when the deployment says which peer is

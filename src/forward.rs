@@ -244,9 +244,12 @@ async fn forward(mut stream: Stream, socket: TcpStream) {
             Outcome::Data(n) => {
                 // Room in this stream's own queue before handing the bytes over:
                 // the queue is the bound on what one stream costs the relay, and
-                // a client that stops reading parks this task here with at most
-                // one chunk in hand.
-                stream.gate.room().await;
+                // it is charged here — as the bytes leave this task — rather than
+                // when a carrier dispatches them, because the carrier's channel
+                // holds up to `CARRIER_QUEUE` messages no carrier has looked at
+                // yet (posthouse#39). A client that stops reading parks this task
+                // here with at most one chunk in hand.
+                stream.gate.room(n).await;
                 let bytes = Bytes::copy_from_slice(&buf[..n]);
                 // §7.4, §8.4: retention is reserved before the bytes can be
                 // handed to a carrier, and the carrier puts them in the replay
@@ -301,7 +304,7 @@ async fn forward(mut stream: Stream, socket: TcpStream) {
                     .route
                     .send(CarrierMsg::Data {
                         id: stream.id,
-                        bytes,
+                        bytes: stream.gate.take(bytes),
                     })
                     .await;
                 if !sent {

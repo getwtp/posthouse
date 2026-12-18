@@ -277,9 +277,12 @@ async fn a_live_carrier_is_fenced_when_its_streams_move() {
 async fn what_is_held_for_a_resume_stays_under_the_session_cap() {
     let bytes = payload();
     let port = source(bytes).await;
-    // Two megabytes against eight streams that will hold a megabyte each: the
-    // budget has to give streams up rather than grow.
-    let cap = 2 << 20;
+    // One mebibyte against eight streams that can each hold a stream window and
+    // a queue of unconfirmed bytes: the budget has to give streams up rather
+    // than grow. (It was two mebibytes, and eight streams never reached it —
+    // they held a window and a few chunks each, which is only more than that
+    // when the queue ahead of a carrier is unbounded, posthouse#39.)
+    let cap = 1 << 20;
     let relay = start(Config {
         allow_private: true,
         allow_ports: None,
