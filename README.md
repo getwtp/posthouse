@@ -280,7 +280,9 @@ only, deny wins, and an empty allowlist meaning today's relay. It is judged at
 `CONNECT`, on the name as asked and before anything is resolved, so an `ip`
 option cannot carry a stream to a name the policy refused. `test/interop.mjs`
 sends the same three `CONNECT`s to both relays and requires the same answer from
-each, which is what keeps the two implementations from drifting.
+each, which is what keeps the two implementations from drifting — a cell that
+runs from the wayfarer pin that carries the policy and says so out loud, rather
+than passing quietly, until a pin predates it.
 
 ## Running
 
@@ -300,8 +302,8 @@ Flags: `--port`, `--host`, `--ports=443,80|any`, `--allow-private`,
 `--grace-ms`, `--max-conn-per-ip`, `--threads`, `--wt-port`, `--wt-cert`,
 `--wt-key`. A list file is one entry per line, commas allowed, `#` starts a
 comment; an entry this build cannot read stops the relay (exit 2) rather than
-starting it with a list other than the one asked for. WebTransport is UDP: `--wt-port=0` picks a
-free port and the line
+starting it with a list other than the one asked for. WebTransport is UDP:
+`--wt-port=0` picks a free port and the line
 
 ```
 posthouse webtransport on 127.0.0.1:4433 cert-sha256=aa:bb:…
