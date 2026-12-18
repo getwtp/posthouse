@@ -22,6 +22,7 @@ pub mod address;
 #[cfg(feature = "alloc-stats")]
 pub mod alloc;
 pub mod carrier;
+pub mod cli;
 pub mod codec;
 pub mod config;
 pub mod forward;

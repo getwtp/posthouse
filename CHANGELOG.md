@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased — a command line that is refused instead of sampled
+
+**A mistyped flag now stops the relay instead of changing it.** `main` read the
+`--name=value` flags it knew and dropped everything else, so `--allow-host` (one
+character short of `--allow-hosts`) started an **open proxy that looked
+configured**, and `--polciy-port` served no policy card while the operator
+believed it did. `--help` did not print usage either: it started a relay.
+
+- The whole vocabulary is one table in `src/cli.rs`. An argument that is not in
+  it, a flag given no value, a value on a flag that takes none, a repeated flag
+  and a bare argument all print the usage on stderr and **exit 2 before a socket
+  is bound**. `--help`/`-h` prints the same list on stdout and exits 0.
+- A value that does not parse is no different: exit 2, **naming the flag**.
+  Every `flag(..).and_then(|v| v.parse().ok())` is gone, so a bad number is no
+  longer silently the default — `--ports=443,http`, `--session-resume=yes` and
+  `--idle-ms=60s` are refusals, not the shipped policy.
+- Two flags that silently did nothing are refusals: `--policy-file` without
+  `--policy-port` (it used to warn that the declaration was unused, so the
+  operator's published posture silently did not exist), and `--wt-cert` without
+  `--wt-key` (self-signed was generated and the operator's certificate ignored).
+  `--allow-hosts` with `--allow-hosts-file` stays a mistake rather than a union,
+  and `--allow-hosts=any` no longer hides a list file given beside it.
+- **The startup policy line names every safety-relevant setting**, in one line:
+  destination ports, `private`, `allow_hosts`, `deny_hosts`, the card's address,
+  `log_destinations`, the caps, the resume windows and the datagram policy. The
+  open-proxy posture is still spelled out in those words.
+- No wire change: no frame, field, code or vector moves.
+
+`tests/cli.rs` launches the binary for each refusal and asserts the exit code and
+stderr — the defect was that a real process started — plus one accepted command
+line held to the startup line, and a 10 s deadline so a relay that did start
+fails the case instead of hanging it.
+
 ## Unreleased — a policy card a stranger can check
 
 **The deployment's posture, published at a URL nobody needs an account for.**

@@ -304,9 +304,10 @@ Flags: `--port`, `--host`, `--ports=443,80|any`, `--allow-private`,
 `--deny-hosts=LIST`, `--deny-hosts-file=FILE`, `--max-streams`, `--idle-ms`,
 `--grace-ms`, `--max-conn-per-ip`, `--threads`, `--wt-port`, `--wt-cert`,
 `--wt-key`, `--policy-port`, `--policy-host`, `--policy-file`,
-`--log-destinations=on|off`. A list file is one entry per line, commas allowed, `#` starts a
-comment; an entry this build cannot read stops the relay (exit 2) rather than
-starting it with a list other than the one asked for. WebTransport is UDP:
+`--log-destinations=on|off`. `--help` prints the list and exits 0. A list file
+is one entry per line, commas allowed, `#` starts a comment; an entry this build
+cannot read stops the relay (exit 2) rather than starting it with a list other
+than the one asked for. WebTransport is UDP:
 `--wt-port=0` picks a free port and the line
 
 ```
@@ -315,6 +316,24 @@ posthouse webtransport on 127.0.0.1:4433 cert-sha256=aa:bb:…
 
 is what a client pins. Without `--wt-cert`/`--wt-key` the endpoint generates a
 self-signed certificate, which is a harness convenience and not a deployment.
+`--wt-cert` and `--wt-key` are one certificate: one without the other, or either
+without `--wt-port`, stops the relay rather than being ignored.
+
+### The command line is checked before anything binds
+
+An argument this build does not understand is **not ignored**: it prints the
+usage on stderr and exits 2, because `--allow-host` for `--allow-hosts` is not a
+relay with a slightly wrong list, it is an open proxy that looks configured, and
+`--polciy-port` is a deployment that publishes nothing while the operator
+believes it publishes a card. The same holds for a value that does not parse
+(exit 2, naming the flag), a value on a flag that takes none, a repeated flag, a
+bare argument, and two sources for one list (`--allow-hosts` with
+`--allow-hosts-file`, or `--deny-hosts` with `--deny-hosts-file`), which is a
+mistake rather than a union.
+
+`tests/cli.rs` proves each refusal by launching the binary and reading its exit
+code and stderr — the defect was that a real process started — and holds one
+real command line to the startup line below.
 
 ## Running a public endpoint
 
