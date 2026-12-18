@@ -17,10 +17,12 @@ env:
   # The wire contract, the golden vectors and the reference relay are
   # getwtp/wayfarer, and this repository pins them rather than copying them.
   #
-  # The wire contract, the reference relay and its test client, at the first
-  # wayfarer release that contains the v2 wire: the split landed in it, so this
-  # is a tag again rather than the commit the split was cut from.
-  WAYFARER: v1.2.0
+  # The wire contract, the reference relay and its test client. v1.3.0 is the
+  # first tag whose reference relay enforces the destination-name policy
+  # (draft 02 §13), so the §13 parity cell in test/interop.mjs runs against it
+  # instead of skipping: at v1.2.0 the relay took --allow-hosts and served
+  # every name on an allowed port anyway.
+  WAYFARER: v1.3.0
   WTP_RELAY_DIR: ${{ github.workspace }}/wayfarer/relay
 
 jobs:
