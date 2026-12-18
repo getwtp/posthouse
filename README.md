@@ -282,10 +282,11 @@ label boundary, case folded, one trailing dot, `*.example.com` for subdomains
 only, deny wins, and an empty allowlist meaning today's relay. It is judged at
 `CONNECT`, on the name as asked and before anything is resolved, so an `ip`
 option cannot carry a stream to a name the policy refused. `test/interop.mjs`
-sends the same three `CONNECT`s to both relays and requires the same answer from
-each, which is what keeps the two implementations from drifting — a cell that
-runs from the wayfarer pin that carries the policy and says so out loud, rather
-than passing quietly, until a pin predates it.
+holds the cell that asks both relays the same three `CONNECT`s and compares their
+answers, but it does not run against the pinned reference relay: that release
+predates §13, so the cell skips and names the pin rather than passing quietly.
+Until then the policy is proven through the wire on this relay's own listener,
+not by cross-relay agreement.
 
 ## Running
 
