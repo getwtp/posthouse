@@ -308,7 +308,8 @@ Flags: `--port`, `--host`, `--ports=443,80|any`, `--allow-private`,
 `--grace-ms`, `--max-conn-per-ip`, `--threads`, `--wt-port`, `--wt-cert`,
 `--wt-key`, `--trusted-proxy=ADDR[/BITS]` (repeatable), `--ticket-key=KID:FILE`
 (repeatable), `--deny-file=FILE`, `--session-byte-limit=BYTES`, `--usage-url=URL`, `--policy-port`,
-`--policy-host`, `--policy-file`, `--log-destinations=on|off`. `--help` prints
+`--policy-host`, `--policy-file`, `--log-destinations=on|off`, `--log-usage`,
+`--usage-log-dir=DIR`. `--help` prints
 the list and exits 0. A list file
 is one entry per line, commas allowed, `#` starts a comment; an entry this build
 cannot read stops the relay (exit 2) rather than starting it with a list other
@@ -598,7 +599,7 @@ does not have.
     "abuse": "abuse@example.com",
     "notes": "Signups are open; reports are answered within two days."
   },
-  "logging": { "destinations": "on", "retention": "30 days" }
+  "logging": { "destinations": "on" }
 }
 ```
 
@@ -610,6 +611,13 @@ enforces, so it wins over the file whichever order the two appear in. A file
 that cannot be parsed stops the relay (exit 2) rather than publishing a card
 that is not the deployment.
 
+**`logging.retention` is not a declaration any more.** It is the window
+`--log-usage` is pruned at, published from the constant the pruner deletes at,
+and a policy file that still names it is **refused at startup** (exit 2) rather
+than accepted and outvoted — a number a file can name is a number no code
+deletes at, which is the failure that made this a section of the design rather
+than a line in a readme.
+
 The card is generated once, at startup, from the values above. It holds no
 source address, no destination, no token and no count, and a request never
 reaches relay state; the only paths it serves are `GET`/`HEAD /policy`, and the
@@ -620,6 +628,54 @@ operator who asked for a published policy must hear that it is not published.
 The first line anyone reads is the one that matters: `hosts.policy` is either
 `allowlist` (with the names) or `open` (the open-proxy posture), and
 `operator.abuse` is `unset` when nobody has published a way to report abuse.
+
+## The reporting line (accounts-and-quotas.md §5)
+
+Off by default. `--log-usage` turns it on and `--usage-log-dir=DIR` says where;
+neither is much use alone, so a relay given one and not the other is exit 2
+before a socket binds — the same rule as `--usage-url` without `--ticket-key`.
+
+```sh
+./target/release/posthouse --log-usage --usage-log-dir=/var/log/posthouse
+```
+
+One line per `CONNECT`, written when that stream ends (a refusal is written at
+once, because it has no bytes to wait for):
+
+```
+ts=2026-12-19T04:11:07Z account=acct_0123456789abcdef dest=web.dev:443 bytes_in=812 bytes_out=65134 result=ok
+ts=2026-12-19T04:11:09Z account=acct_0123456789abcdef dest=blocked.example:443 bytes_in=0 bytes_out=0 result="refused:host not in allow-hosts"
+```
+
+Six fields and nothing else. There is no field for a URL path, a header or a
+cookie, because the relay terminates no TLS and cannot see any of them: a field
+that looked like it might carry one would be a claim this software cannot keep.
+`account=-` is a session with no ticket. A value containing a space, a quote or
+an `=` is quoted, so `result=refused:…` stays one field whatever the reason says.
+
+The bytes are **the session's own counters**, the ones §3 charges — so the sum
+of a window's lines is that window's rollup, and a line and a rollup cannot
+disagree about how much a session moved.
+
+Files are `usage-YYYY-MM-DD.log` in the directory, one per UTC day, rotated on
+the first line of the new day. **Retention is 30 days and it is code**: the
+writer thread prunes at startup and hourly, deleting every file whose mtime is
+at or past `usage_log::RETENTION`, and printing each name it deletes:
+
+```
+posthouse pruned usage-days=30 file=usage-2026-11-18.log
+```
+
+Only names of the form `usage-YYYY-MM-DD.log` are candidates, so a directory
+holding anything else keeps it. The number the pruner deletes at is the number
+the card publishes (`logging.retention`), and `--log-usage` off means the card
+says `none` rather than a window nothing keeps.
+
+Lines go to a bounded queue drained by one thread that owns the file handle; a
+full queue drops lines and counts them, and the count is printed rather than
+grown into. A relay whose process exits with streams still open loses their
+lines, and a stream whose carrier vanished is written when the stream ends —
+that is the session grace window's length for a session with resumption.
 
 ## Tests and gates
 

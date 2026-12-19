@@ -289,6 +289,30 @@ fn main() {
     cfg.log_destinations = log_flag.unwrap_or_else(|| declared_logging.unwrap_or(true));
     cfg.sources.logging_destinations = log_flag.is_some() || declared_logging.is_some();
 
+    // §5: the reporting line. Off unless asked for, and the directory is not
+    // optional when it is asked for: a line with nowhere to go is a promise the
+    // card would then publish and nothing keeps. Two flags rather than one
+    // because `--log-destinations` writes to stderr, where the retention is the
+    // journal's and not this relay's — folding them would make the card's number
+    // cover lines nothing here prunes.
+    let log_usage = opts.present("log-usage");
+    let usage_log_dir = opts.text("usage-log-dir");
+    match (log_usage, usage_log_dir) {
+        (true, None) => die(
+            "--log-usage needs --usage-log-dir=DIR: the line has to be kept somewhere the pruner can delete it from",
+        ),
+        (false, Some(_)) => die("--usage-log-dir is unused without --log-usage"),
+        (false, None) => {}
+        (true, Some(dir)) => {
+            cfg.usage_log = Some(
+                posthouse::usage_log::Log::open(dir)
+                    .unwrap_or_else(|err| die(&format!("--usage-log-dir={dir}: {err}"))),
+            );
+            cfg.usage_log_dir = Some(dir.to_string());
+            cfg.sources.log_usage = true;
+        }
+    }
+
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all();
     if threads > 0 {
@@ -443,13 +467,17 @@ fn policy_line(
     let mut line = String::from("posthouse policy");
     let _ = write!(
         line,
-        " ports={} private={} allow_hosts={} deny_hosts={} policy_card={} log_destinations={}",
+        " ports={} private={} allow_hosts={} deny_hosts={} policy_card={} log_destinations={} log_usage={}",
         ports(&cfg.allow_ports),
         cfg.allow_private,
         names(allow, "any"),
         names(deny, "none"),
         card.map_or_else(|| "off".to_string(), |addr| addr.to_string()),
         on_off(cfg.log_destinations),
+        match &cfg.usage_log_dir {
+            Some(dir) => format!("{dir} ({} days)", posthouse::usage_log::RETENTION_DAYS),
+            None => "off".to_string(),
+        },
     );
     let _ = write!(
         line,

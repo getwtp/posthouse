@@ -84,6 +84,10 @@ pub async fn run(stream: Stream) {
     match dial(&stream).await {
         Ok(socket) => forward(stream, socket).await,
         Err(refusal) => {
+            // §5: the stream was admitted and its origin never took it, so the
+            // one line about this `CONNECT` says refused and why, with the bytes
+            // it actually moved rather than an `ok` it did not earn.
+            session.note_dial_refusal(id, &refusal.reason);
             route
                 .send(CarrierMsg::Reset {
                     id,
