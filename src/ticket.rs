@@ -262,8 +262,11 @@ fn kid_ok(kid: &str) -> bool {
 }
 
 /// Account ids and class names: the characters a URL path and a JSON string
-/// both carry unescaped, and never the `.` that separates ticket fields.
-fn name_ok(name: &str) -> bool {
+/// both carry unescaped, and never the `.` that separates ticket fields. `pub`
+/// in the crate because the deny list (`crate::deny`) validates its lines with
+/// the same predicate a ticket's account field is held to: a list that accepted
+/// an id this relay could never see in a ticket would deny nobody.
+pub(crate) fn name_ok(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name

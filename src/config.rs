@@ -196,6 +196,12 @@ pub struct Config {
     /// `--ticket-key` (accounts-and-quotas.md §1). Empty is today's relay: the
     /// `token` field is never read and every session is unauthenticated.
     pub tickets: crate::ticket::Tickets,
+    /// §4: the accounts this relay refuses, from `--deny-file`. Checked when a
+    /// ticket verifies, so a session already admitted keeps its streams until
+    /// its ticket's expiry — the deny list ends a session, it does not cut one.
+    /// `None` is a relay with no list: every valid ticket is admitted, which is
+    /// every deployment before §4 existed.
+    pub deny: Option<std::sync::Arc<crate::deny::Deny>>,
     /// What this relay carried, per account, for the window being collected
     /// (§3). `None` is a relay that reports nothing: the counters are not kept
     /// and no rollup is posted, and the card says so.
@@ -265,6 +271,7 @@ impl Default for Config {
             log_destinations: true,
             sources: crate::policy::Sources::default(),
             tickets: crate::ticket::Tickets::new(),
+            deny: None,
             usage: None,
             usage_url: None,
         }

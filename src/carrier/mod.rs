@@ -346,6 +346,31 @@ impl Conn {
             .tickets
             .verify(&hello.token, crate::ticket::now_unix());
 
+        // §4: a ticket this relay can stand behind for an account the front has
+        // suspended. Unlike every refusal above, this one is *named*: whoever is
+        // refused already holds a valid ticket, so saying why tells a forger
+        // nothing it did not have. The account and the reason go to this relay's
+        // own log and the wire gets the protocol's ordinary refusal — an `ERROR`
+        // and a close, the same shape any other admission refusal takes — because
+        // a connection that simply went quiet would be indistinguishable from a
+        // broken relay. A session already admitted is untouched: this is checked
+        // at `HELLO`, so its streams run to their ticket's expiry or its session
+        // cap rather than being cut silently.
+        if let Some(account) = &account {
+            if self
+                .cfg
+                .deny
+                .as_ref()
+                .is_some_and(|deny| deny.contains(&account.id))
+            {
+                eprintln!("{}", crate::deny::refusal_line(&account.id));
+                return Err(Fatal::new(
+                    BLOCKED_BY_POLICY,
+                    "account on this relay's deny list",
+                ));
+            }
+        }
+
         let (tx, rx) = mpsc::channel(CARRIER_QUEUE);
         self.rx = rx;
         self.carrier_tx = tx.clone();

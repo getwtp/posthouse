@@ -55,6 +55,7 @@ pub struct Sources {
     pub private_ranges: bool,
     pub trusted_proxies: bool,
     pub ticket_keys: bool,
+    pub ticket_deny: bool,
     pub connections_per_ip: bool,
     pub carriers_per_session: bool,
     pub streams_per_carrier: bool,
@@ -313,6 +314,16 @@ fn card(cfg: &Config) -> Value {
             "verify": if cfg.tickets.is_empty() { "off" } else { "on" },
             "keys": json!(cfg.tickets.kids()),
             "classes": class_table(cfg),
+            // §4: whether a suspension can reach this relay at all. A relay with
+            // no deny file admits every ticket the front mints; one with a file
+            // refuses a listed account at admission. The count is deliberately
+            // absent: the card is built once, the file changes without a
+            // restart, and a number frozen at startup would be a published
+            // figure nothing enforces.
+            "deny": {
+                "policy": if cfg.deny.is_some() { "file" } else { "off" },
+                "source": source(sources.ticket_deny),
+            },
             "source": source(sources.ticket_keys),
         },
         "limits": {
@@ -461,6 +472,13 @@ fn render_html(card: &Value) -> String {
         "<b>off</b> — the HELLO token field is not read; every session is unauthenticated"
             .to_string()
     };
+    let deny_value = if tickets["deny"]["policy"].as_str() == Some("file") {
+        "<b>enforced</b> — an account on this relay's deny list is refused at admission,          and a session already carrying streams ends at its ticket's expiry"
+            .to_string()
+    } else {
+        "<b>off</b> — no deny list is read; every ticket this relay can verify is admitted"
+            .to_string()
+    };
     let classes = match tickets["classes"].as_object() {
         None => "not enforced".to_string(),
         Some(classes) => classes
@@ -540,6 +558,7 @@ fn render_html(card: &Value) -> String {
     ));
     html.push_str(&row("Session byte quota", &session_quota));
     html.push_str(&row("Account tickets", &ticket_value));
+    html.push_str(&row("Suspended accounts", &deny_value));
     html.push_str(&row("Quota classes", &classes));
     html.push_str("</table>\n<h2>Datagrams</h2>\n<table>\n");
     html.push_str(&row("UDP associations", &datagrams));
