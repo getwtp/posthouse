@@ -192,6 +192,11 @@ const FLAGS: &[Flag] = &[
         help: "account-ticket key as KID:FILE, 0600; repeatable (default none)",
     },
     Flag {
+        name: "deny-file",
+        kind: Kind::File,
+        help: "account ids refused at admission, one per line; re-read when it changes",
+    },
+    Flag {
         name: "session-byte-limit",
         kind: Kind::U64,
         help: "bytes one session without a ticket may move inbound; 0 is off (default 0)",

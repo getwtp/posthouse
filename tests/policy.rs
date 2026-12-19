@@ -156,9 +156,18 @@ fn assert_schema(card: &Value) {
 
     keys(
         &card["tickets"],
-        &["verify", "keys", "classes", "source"],
+        &["verify", "keys", "classes", "deny", "source"],
         "tickets",
     );
+    // §4: whether a suspension can reach this relay, published beside the
+    // classes it applies to.
+    keys(
+        &card["tickets"]["deny"],
+        &["policy", "source"],
+        "tickets.deny",
+    );
+    let deny = card["tickets"]["deny"]["policy"].as_str().unwrap();
+    assert!(deny == "file" || deny == "off");
     let verify = card["tickets"]["verify"].as_str().unwrap();
     assert!(verify == "on" || verify == "off");
     assert_source(&card["tickets"], "tickets");
@@ -538,6 +547,10 @@ fn a_relay_with_a_ticket_key_publishes_what_it_verifies() {
     assert_eq!(plain.json()["tickets"]["verify"], "off");
     assert!(plain.json()["tickets"]["classes"].is_null());
     assert!(plain.html().contains("HELLO token field is not read"));
+    // §4: no `--deny-file` means no deny list, and the card says that rather
+    // than publishing a list nobody reads.
+    assert_eq!(plain.json()["tickets"]["deny"]["policy"], "off");
+    assert_eq!(plain.json()["tickets"]["deny"]["source"], "default");
 }
 
 #[test]

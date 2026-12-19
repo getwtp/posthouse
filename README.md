@@ -307,7 +307,7 @@ Flags: `--port`, `--host`, `--ports=443,80|any`, `--allow-private`,
 `--deny-hosts=LIST`, `--deny-hosts-file=FILE`, `--max-streams`, `--idle-ms`,
 `--grace-ms`, `--max-conn-per-ip`, `--threads`, `--wt-port`, `--wt-cert`,
 `--wt-key`, `--trusted-proxy=ADDR[/BITS]` (repeatable), `--ticket-key=KID:FILE`
-(repeatable), `--session-byte-limit=BYTES`, `--usage-url=URL`, `--policy-port`,
+(repeatable), `--deny-file=FILE`, `--session-byte-limit=BYTES`, `--usage-url=URL`, `--policy-port`,
 `--policy-host`, `--policy-file`, `--log-destinations=on|off`. `--help` prints
 the list and exits 0. A list file
 is one entry per line, commas allowed, `#` starts a comment; an entry this build
@@ -479,6 +479,49 @@ posthouse --ticket-key=k1:/etc/posthouse/ticket.key --policy-port=8082 ...
   relay that cannot see the day cannot enforce it. The relay's own wall is the
   per-session byte limit above; the day is the front's ledger, fed by the rollup
   below.
+
+## Revocation: `--deny-file`
+
+An account is suspended in the front, and the front publishes the suspended ids;
+this relay reads them from a file (accounts-and-quotas.md §4).
+
+```sh
+# one account id per line; blank lines and # comments ignored
+cat /etc/posthouse/deny.txt
+acct_9f2c01d4a7b3e655
+posthouse --ticket-key=k1:/etc/posthouse/ticket.key --deny-file=/etc/posthouse/deny.txt ...
+```
+
+- **Checked when a ticket verifies.** A carrier presenting a valid ticket for a
+  listed account ends with `ERROR` / `BLOCKED_BY_POLICY` and the reason `account
+  on this relay's deny list`, which is an ordinary admission refusal and not
+  silence. The relay's own stderr names the account:
+  `posthouse refused account=acct_… reason=deny-list`. This is not the
+  unauthenticated-session answer a *bad* ticket gets: whoever is refused already
+  held a valid ticket, so naming the reason tells a forger nothing.
+- **Re-read when the file changes**, in both directions: a write, an edit, or an
+  `mv` of a new list over the old one takes effect on the next `HELLO`. There is
+  no signal handler and no new protocol — the file's own metadata is the trigger,
+  and one `stat` per admission is the whole cost. A file that becomes unreadable
+  mid-flight keeps the list already in hand and logs once; a relay that could not
+  read its list at startup stops (exit 2) rather than running with no list at all.
+- **A live session is not cut.** The check is at admission, so a session already
+  carrying streams keeps them until its ticket expires or its session cap is
+  spent, and only its *next* carrier is refused. Cutting it now would close the
+  carrier and drop every stream without a `RESET` on the wire — a silent cut in
+  place of a stream that can still finish — so it is deliberately not built.
+- **`--deny-file` without `--ticket-key` stops the relay.** With no key no ticket
+  verifies, so the list could never be consulted; accepting the flag would be a
+  suspension that does not suspend.
+- The card publishes `tickets.deny.policy: "file"` where a list is in force and
+  `"off"` where none is. It publishes no count: the card is built once and the
+  file changes without a restart, so a number frozen at startup would be a
+  published figure nothing enforces.
+
+The front half — producing that file from the one suspension field, with a
+signature made from the ticket key — is `getwtp/demo-proxy`'s `GET /deny-list`
+and its `scripts/deny-list.sh`. Nothing on this side fetches it: the relay reads
+a local file, and the file is written by an operator command.
 
 ## Usage rollup: `--usage-url`
 

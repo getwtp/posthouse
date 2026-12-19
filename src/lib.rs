@@ -26,6 +26,7 @@ pub mod cli;
 pub mod client;
 pub mod codec;
 pub mod config;
+pub mod deny;
 pub mod forward;
 pub mod host;
 pub mod negotiate;

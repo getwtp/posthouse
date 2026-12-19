@@ -211,6 +211,44 @@ fn a_ticket_key_that_is_not_a_key_stops_the_relay() {
     assert_refused(&output, &["--ticket-key=k1", "more than once"]);
 }
 
+/// §4: a deny list is checked when a ticket verifies, so without a ticket key it
+/// could never be consulted. A relay that accepted the flag and denied nobody
+/// would be a suspension that does not suspend, so the combination stops the
+/// relay instead.
+#[test]
+fn a_deny_file_without_a_ticket_key_is_refused() {
+    let path = std::env::temp_dir().join(format!("posthouse-deny-cli-{}.txt", std::process::id()));
+    std::fs::write(
+        &path, "acct-1
+",
+    )
+    .expect("write deny file");
+    let output = run(&["--port=0", &format!("--deny-file={}", path.display())]);
+    assert_refused(&output, &["--deny-file", "--ticket-key"]);
+    let _ = std::fs::remove_file(path);
+}
+
+/// A deny file this build cannot read stops the relay before it binds: the same
+/// rule the destination lists follow, and the reason a typo cannot silently deny
+/// nobody.
+#[test]
+fn a_deny_file_that_is_missing_or_unreadable_stops_the_relay() {
+    let key = std::env::temp_dir().join(format!("posthouse-deny-cli-{}.key", std::process::id()));
+    std::fs::write(&key, b"a cli test ticket key, longer than 32 bytes").expect("write key");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("chmod 600");
+    }
+    let output = run(&[
+        "--port=0",
+        &format!("--ticket-key=k1:{}", key.display()),
+        &format!("--deny-file={}", "/nonexistent/deny.txt"),
+    ]);
+    assert_refused(&output, &["--deny-file=/nonexistent/deny.txt"]);
+    let _ = std::fs::remove_file(key);
+}
+
 #[test]
 fn help_prints_usage_and_exits_zero() {
     for help in ["--help", "-h"] {

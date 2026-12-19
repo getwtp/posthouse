@@ -161,6 +161,19 @@ fn main() {
         let key = posthouse::ticket::Key::read(kid, path).unwrap_or_else(|err| die(&err));
         cfg.tickets.push(key);
     }
+    // §4: the deny list. Read here so a file that cannot be read stops the relay
+    // before it binds — an operator who configured a list and got a relay that
+    // denies nobody has a suspension that does not suspend. Without a ticket key
+    // no ticket verifies, so the list could never be consulted: that combination
+    // stops the relay rather than being accepted and ignored.
+    if let Some(path) = opts.text("deny-file") {
+        if cfg.tickets.is_empty() {
+            die("--deny-file needs a --ticket-key: the list is checked when a ticket verifies, and without a key no ticket verifies");
+        }
+        cfg.deny = Some(std::sync::Arc::new(
+            posthouse::deny::Deny::read(path).unwrap_or_else(|err| die(&err)),
+        ));
+    }
     // §3's wall, for a session with no class: a ticket's class supplies its own
     // number (`--ticket-key` deployments), and this is the relay-wide default a
     // deployment without classes can state. `0` is off, which is what every
@@ -214,6 +227,7 @@ fn main() {
     cfg.sources.private_ranges = opts.present("allow-private");
     cfg.sources.trusted_proxies = opts.present("trusted-proxy");
     cfg.sources.ticket_keys = opts.present("ticket-key");
+    cfg.sources.ticket_deny = opts.present("deny-file");
     cfg.sources.session_byte_limit = opts.present("session-byte-limit");
     cfg.sources.connections_per_ip = opts.present("max-conn-per-ip");
     cfg.sources.streams_per_carrier = opts.present("max-streams");
