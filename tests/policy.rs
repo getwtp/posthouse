@@ -257,16 +257,38 @@ fn assert_schema(card: &Value) {
         assert_number(&card["retention"][field], &format!("retention.{field}"));
     }
 
-    keys(&card["logging"], &["destinations", "retention"], "logging");
+    keys(
+        &card["logging"],
+        &["destinations", "usage", "retention"],
+        "logging",
+    );
     let destinations = card["logging"]["destinations"]["value"].as_str().unwrap();
     assert!(destinations == "on" || destinations == "off");
     assert_source(&card["logging"]["destinations"], "logging.destinations");
-    assert_declared(&card["logging"]["retention"], "logging.retention");
-    if destinations == "off" {
-        assert_eq!(
-            card["logging"]["retention"]["value"], "none",
-            "nothing is retained when nothing is written"
-        );
+
+    // §5: the usage line is a choice, so it is `off` by default and says so.
+    let usage = &card["logging"]["usage"];
+    keys(usage, &["value", "source", "dir"], "logging.usage");
+    let writing = usage["value"].as_str().unwrap();
+    assert!(writing == "on" || writing == "off");
+    assert_source(usage, "logging.usage");
+    if writing == "off" {
+        assert!(usage["dir"].is_null(), "a line that is off has no file");
+    } else {
+        assert!(usage["dir"].is_string(), "a line that is on names its file");
+    }
+    // §5's central rule: the retention published is the one the pruner enforces,
+    // and it is the same number in both places, never "unset" — a relay that
+    // writes nothing keeps nothing, and a relay that writes keeps exactly the
+    // window its pruner deletes at.
+    let retention = &card["logging"]["retention"];
+    assert!(retention["value"].is_string());
+    if writing == "off" {
+        assert_eq!(retention["value"], "none");
+        assert_source(retention, "logging.retention");
+    } else {
+        assert_eq!(retention["value"], posthouse::usage_log::label());
+        assert_eq!(retention["source"], "enforced");
     }
 
     keys(&card["operator"], &["name", "abuse", "notes"], "operator");
@@ -291,6 +313,9 @@ fn the_card_matches_the_documented_schema_with_defaults_marked_as_defaults() {
     assert_eq!(value["limits"]["connections_per_ip"]["value"], 32);
     assert_eq!(value["retention"]["retained_streams"]["value"], 64);
     assert_eq!(value["logging"]["destinations"]["value"], "on");
+    assert_eq!(value["logging"]["usage"]["value"], "off");
+    assert_eq!(value["logging"]["usage"]["source"], "default");
+    assert_eq!(value["logging"]["retention"]["value"], "none");
 }
 
 #[test]
@@ -301,8 +326,11 @@ fn a_value_the_operator_did_not_set_is_unset_never_a_default() {
         assert_eq!(value["operator"][field]["value"], "unset");
         assert_eq!(value["operator"][field]["source"], "unset");
     }
-    assert_eq!(value["logging"]["retention"]["value"], "unset");
-    assert_eq!(value["logging"]["retention"]["source"], "unset");
+    // Retention is the one logging value no operator declares: the relay's
+    // pruner owns it, so the card answers `none` for a relay that writes no
+    // line. `unset` was the old answer and was a promise no code kept.
+    assert_eq!(value["logging"]["retention"]["value"], "none");
+    assert_eq!(value["logging"]["retention"]["source"], "default");
 }
 
 #[test]
@@ -324,7 +352,7 @@ fn the_card_reflects_the_configuration_it_was_built_from() {
         webtransport: true,
         log_destinations: false,
         declaration: Declaration::parse(
-            r#"{"operator":{"name":"Example <Operator>","abuse":"abuse@example.com"},"logging":{"retention":"30 days"}}"#,
+            r#"{"operator":{"name":"Example <Operator>","abuse":"abuse@example.com"}}"#,
         )
         .unwrap(),
         sources: posthouse::policy::Sources {
@@ -384,7 +412,7 @@ fn the_card_reflects_the_configuration_it_was_built_from() {
 #[test]
 fn a_policy_file_that_cannot_be_read_or_understood_is_an_error() {
     let declaration = Declaration::parse(
-        r#"{"operator":{"name":"Example","abuse":"abuse@example.com"},"logging":{"destinations":"off","retention":"30 days"}}"#,
+        r#"{"operator":{"name":"Example","abuse":"abuse@example.com"},"logging":{"destinations":"off"}}"#,
     )
     .unwrap();
     assert_eq!(
@@ -392,7 +420,18 @@ fn a_policy_file_that_cannot_be_read_or_understood_is_an_error() {
         Some("abuse@example.com")
     );
     assert_eq!(declaration.logging.destinations, Some(false));
-    assert_eq!(declaration.logging.retention.as_deref(), Some("30 days"));
+
+    // §5: a retention a file can name is a retention no code deletes at, so the
+    // key is refused by name rather than accepted and outvoted.
+    let refused = Declaration::parse(r#"{"logging":{"retention":"30 days"}}"#).unwrap_err();
+    assert!(
+        refused.contains("logging.retention") && refused.contains("enforced"),
+        "the refusal says retention is enforced now: {refused}"
+    );
+    assert!(
+        refused.contains(&posthouse::usage_log::label()),
+        "the refusal names the number the pruner deletes at: {refused}"
+    );
 
     assert!(Declaration::parse(r#"{"operatr":{}}"#)
         .unwrap_err()
@@ -557,7 +596,7 @@ fn a_relay_with_a_ticket_key_publishes_what_it_verifies() {
 fn the_endpoint_serves_the_card_and_nothing_about_a_connection() {
     let port = free_port();
     let file = policy_file(
-        r#"{"operator":{"name":"Endpoint Operator","abuse":"abuse@endpoint.example"},"logging":{"retention":"30 days"}}"#,
+        r#"{"operator":{"name":"Endpoint Operator","abuse":"abuse@endpoint.example"}}"#,
     );
     let _relay = spawn_policy(port, &[&format!("--policy-file={}", file.display())]);
 
@@ -565,7 +604,10 @@ fn the_endpoint_serves_the_card_and_nothing_about_a_connection() {
     assert_schema(&card);
     assert_eq!(card["operator"]["name"]["value"], "Endpoint Operator");
     assert_eq!(card["operator"]["abuse"]["value"], "abuse@endpoint.example");
-    assert_eq!(card["logging"]["retention"]["value"], "30 days");
+    // No `--log-usage` on this relay, so the card says what is true of it: the
+    // line is off and nothing is kept.
+    assert_eq!(card["logging"]["usage"]["value"], "off");
+    assert_eq!(card["logging"]["retention"]["value"], "none");
 
     let json = get(port, "/policy", "application/json").unwrap();
     assert!(json.starts_with("HTTP/1.1 200"));
@@ -588,6 +630,10 @@ fn the_endpoint_serves_the_card_and_nothing_about_a_connection() {
     assert!(html.contains("content-type: text/html"));
     assert!(html.contains("abuse@endpoint.example"));
     assert!(html.contains("Endpoint Operator"));
+    // The logging section names both halves, so a reader can tell a relay that
+    // keeps a line from one that does not without reading the JSON.
+    assert!(html.contains("Usage line"));
+    assert!(html.contains("Retention"));
 
     let head_only = head(port, "HEAD", "/policy").unwrap();
     assert!(head_only.starts_with("HTTP/1.1 200"));
@@ -664,7 +710,7 @@ fn a_policy_port_that_cannot_bind_fails_startup_before_the_relay_serves() {
 #[test]
 fn the_flag_wins_over_the_policy_file_in_both_orders() {
     let file = policy_file(
-        r#"{"operator":{"name":"File Operator","abuse":"abuse@file.example"},"logging":{"destinations":"off","retention":"7 days"}}"#,
+        r#"{"operator":{"name":"File Operator","abuse":"abuse@file.example"},"logging":{"destinations":"off"}}"#,
     );
 
     // The file alone: logging is off, so its retention is none.
@@ -693,7 +739,9 @@ fn the_flag_wins_over_the_policy_file_in_both_orders() {
             "the flag {order} the file"
         );
         assert_eq!(card["logging"]["destinations"]["source"], "configured");
-        assert_eq!(card["logging"]["retention"]["value"], "7 days");
+        // No `--log-usage`, so no line and no retention, whatever the file says
+        // about destinations.
+        assert_eq!(card["logging"]["retention"]["value"], "none");
     }
 
     let _ = fs::remove_file(file);

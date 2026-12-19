@@ -114,6 +114,12 @@ pub struct Conn {
     /// the connection idle timeout "no frames at all", so this is what keeps a
     /// carrier that is sending but not receiving from being reaped as idle.
     written: u64,
+    /// §5: the `CONNECT` being handled right now, as its stream id and its
+    /// destination, so every refusal path — policy, port, protocol, the stream
+    /// cap — can write the one line a report needs without each of them having
+    /// to carry the destination to the log. Taken by whichever comes first, the
+    /// admission or the refusal, which is what makes it exactly one line.
+    connect_dest: Option<(u32, String)>,
 }
 
 impl Conn {
@@ -171,6 +177,7 @@ impl Conn {
             resume_named: None,
             ledgers: Ledgers::default(),
             written: 0,
+            connect_dest: None,
         }
     }
 
@@ -590,7 +597,7 @@ impl Conn {
             }
             self.written += 1;
             if let Some(session) = &self.session {
-                session.add_bytes_out(len as u64);
+                session.add_bytes_out(id, len as u64);
             }
             // §7.2: what has actually gone out is what a resume may be asked to
             // repeat from. New bytes move it by their length; a retransmission

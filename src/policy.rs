@@ -40,7 +40,6 @@ pub struct Operator {
 #[derive(Debug, Clone, Default)]
 pub struct Logging {
     pub destinations: Option<bool>,
-    pub retention: Option<String>,
 }
 
 /// Which policy values the operator configured, so the card can publish a
@@ -67,6 +66,9 @@ pub struct Sources {
     pub retained_bytes: bool,
     pub datagrams: bool,
     pub logging_destinations: bool,
+    /// §5: `--log-usage` and its directory. A boolean like the others: the card
+    /// publishes a default as a default, and "on" for this one is never a default.
+    pub log_usage: bool,
 }
 
 fn member(object: &Map<String, Value>, key: &str, owner: &str) -> Result<Option<String>, String> {
@@ -117,7 +119,18 @@ impl Declaration {
                 .as_object()
                 .ok_or_else(|| "policy file: logging is not an object".to_string())?;
             for key in logging.keys() {
-                if !["destinations", "retention"].contains(&key.as_str()) {
+                // §5: retention is no longer a declaration. The relay prunes at
+                // `usage_log::RETENTION_DAYS` and publishes that number, so a file
+                // that still names a retention is refused at startup rather than
+                // accepted and outvoted — the same rule as any other flag this
+                // version cannot enforce.
+                if key == "retention" {
+                    return Err(format!(
+                        "policy file: logging.retention is enforced by the relay now ({} when --log-usage is on), not declared; remove the key",
+                        crate::usage_log::label()
+                    ));
+                }
+                if key != "destinations" {
                     return Err(format!("policy file: unknown logging key {key:?}"));
                 }
             }
@@ -129,10 +142,7 @@ impl Declaration {
                     return Err("policy file: logging.destinations is \"on\" or \"off\"".to_string())
                 }
             };
-            declaration.logging = Logging {
-                destinations,
-                retention: member(logging, "retention", "logging")?,
-            };
+            declaration.logging = Logging { destinations };
         }
         Ok(declaration)
     }
@@ -256,12 +266,22 @@ fn card(cfg: &Config) -> Value {
         "value": if cfg.log_destinations { "on" } else { "off" },
         "source": source(sources.logging_destinations),
     });
-    // Nothing is written when logging is off, so nothing is kept; otherwise
-    // only the operator can say, and "unset" is not "none".
-    let log_retention = if cfg.log_destinations {
-        declared(&cfg.declaration.logging.retention)
+    // §5: the retention is the one the pruner enforces, published from that
+    // constant — never from a file, because a number a file can name is a number
+    // no code deletes at. `none` is the honest answer for a relay whose line is
+    // off: nothing is written, so nothing is kept.
+    let usage_log = json!({
+        "value": if cfg.usage_log.is_some() { "on" } else { "off" },
+        "source": source(sources.log_usage),
+        "dir": match &cfg.usage_log_dir {
+            Some(dir) => json!(dir),
+            None => Value::Null,
+        },
+    });
+    let log_retention = if cfg.usage_log.is_some() {
+        json!({ "value": crate::usage_log::label(), "source": "enforced" })
     } else {
-        json!({ "value": "none", "source": source(sources.logging_destinations) })
+        json!({ "value": "none", "source": source(sources.log_usage) })
     };
 
     json!({
@@ -347,6 +367,7 @@ fn card(cfg: &Config) -> Value {
         },
         "logging": {
             "destinations": destinations,
+            "usage": usage_log,
             "retention": log_retention,
         },
         "operator": {
@@ -462,6 +483,23 @@ fn render_html(card: &Value) -> String {
         )
     };
     let logging_on = logging["destinations"]["value"] == "on";
+    let usage_on = logging["usage"]["value"] == "on";
+    let usage_value = if usage_on {
+        format!(
+            "<b>on</b> — one line per connection: the time, the account, the destination, bytes in each direction and the result, in <code>{}</code>",
+            esc(logging["usage"]["dir"].as_str().unwrap_or(""))
+        )
+    } else {
+        "<b>off</b> — no line is written and nothing about a connection is kept".to_string()
+    };
+    let retention_value = if usage_on {
+        format!(
+            "<b>{}</b>, pruned daily by the relay — a file past the window is deleted, not kept and not archived",
+            esc(&shown(&logging["retention"]))
+        )
+    } else {
+        format!("<b>{}</b>", esc(&shown(&logging["retention"])))
+    };
     let tickets = &card["tickets"];
     let ticket_value = if tickets["verify"].as_str() == Some("on") {
         format!(
@@ -473,7 +511,12 @@ fn render_html(card: &Value) -> String {
             .to_string()
     };
     let deny_value = if tickets["deny"]["policy"].as_str() == Some("file") {
-        "<b>enforced</b> — an account on this relay's deny list is refused at admission,          and a session already carrying streams ends at its ticket's expiry"
+        // §4 as measured (WAYF-212): a refusal is checked when a credential is
+        // presented, not per tick, and a live session is not cut. This row said
+        // "ends at its ticket's expiry" until that measurement; a card that
+        // described a stronger guarantee than the code keeps is the failure this
+        // section exists to prevent.
+        "<b>enforced</b> — an account on this relay's deny list is refused at admission; a session already running keeps working until its session byte quota or its          carrier ends"
             .to_string()
     } else {
         "<b>off</b> — no deny list is read; every ticket this relay can verify is admitted"
@@ -584,7 +627,8 @@ fn render_html(card: &Value) -> String {
             "<b>off</b> — nothing is written"
         },
     ));
-    html.push_str(&row("Retention", &shown(&logging["retention"])));
+    html.push_str(&row("Usage line", &usage_value));
+    html.push_str(&row("Retention", &retention_value));
     html.push_str("</table>\n<h2>Operator</h2>\n<table>\n");
     html.push_str(&row("Name", &shown(&operator["name"])));
     html.push_str(&row("Abuse", &shown(&operator["abuse"])));

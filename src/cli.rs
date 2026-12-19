@@ -281,6 +281,16 @@ const FLAGS: &[Flag] = &[
         kind: Kind::Switch,
         help: "one line per refused destination (default on)",
     },
+    Flag {
+        name: "log-usage",
+        kind: Kind::Bool,
+        help: "one line per connection, kept for 30 days (default off)",
+    },
+    Flag {
+        name: "usage-log-dir",
+        kind: Kind::File,
+        help: "where --log-usage keeps its daily files",
+    },
 ];
 
 /// Why a command line was refused. `Help` is the one answer that is not a

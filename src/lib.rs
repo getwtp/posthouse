@@ -42,6 +42,7 @@ pub mod session;
 pub mod ticket;
 pub mod udp;
 pub mod usage;
+pub mod usage_log;
 pub mod webtransport;
 pub mod window;
 

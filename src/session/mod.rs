@@ -224,6 +224,22 @@ struct Inner {
     /// What this session's UDP associations may still send the relay, all of
     /// them together (§6.3).
     udp_ingress: Bucket,
+    /// §5: one entry per `CONNECT` that has been admitted and has not ended,
+    /// carrying what a report needs about it and the bytes it has moved. Both go
+    /// away together: the line is written from this entry when the stream ends,
+    /// and a stream that never opened has no entry at all.
+    connects: HashMap<StreamId, ConnectLine>,
+}
+
+/// §5: what one admitted `CONNECT` will say when its stream ends. `result` starts
+/// `ok` and a dial that never reached its origin replaces it, so the line reports
+/// what happened rather than what was intended.
+struct ConnectLine {
+    ts: String,
+    dest: String,
+    result: String,
+    bytes_in: u64,
+    bytes_out: u64,
 }
 
 pub struct Session {
@@ -337,6 +353,7 @@ impl Session {
                 closed: false,
                 generation: 0,
                 udp_ingress,
+                connects: HashMap::new(),
             }),
         }
     }
@@ -533,13 +550,23 @@ impl Session {
     /// asked to replay, so its bytes are the session's budget back, not memory
     /// held for an answer that cannot come.
     pub fn end_stream(&self, id: StreamId) {
-        let mut inner = self.inner.lock().expect("session");
-        if let Some(slot) = inner.streams.remove(&id) {
-            if let Some(carrier) = inner.carriers.get(&slot.carrier) {
-                carrier.streams.fetch_sub(1, Ordering::Relaxed);
+        let line = {
+            let mut inner = self.inner.lock().expect("session");
+            let line = inner.connects.remove(&id);
+            if let Some(slot) = inner.streams.remove(&id) {
+                if let Some(carrier) = inner.carriers.get(&slot.carrier) {
+                    carrier.streams.fetch_sub(1, Ordering::Relaxed);
+                }
+                slot.ledger.lock().expect("ledger").clear();
+                slot.route.close();
             }
-            slot.ledger.lock().expect("ledger").clear();
-            slot.route.close();
+            line
+        };
+        // §5: the stream is over, so the line about its `CONNECT` is complete.
+        // Written outside the lock: the writer only queues it, but a lock held
+        // across anything that can fail is a lock held for someone else's I/O.
+        if let Some(line) = line {
+            self.write_connect_line(line);
         }
     }
 
@@ -646,10 +673,15 @@ impl Session {
     /// Counts bytes both ways, and reports a session that has spent its quota.
     /// The quota is the session's own: a ticket names a class, and the class's
     /// number travels with the session rather than with the process.
-    pub fn add_bytes_in(&self, len: u64) -> bool {
+    pub fn add_bytes_in(&self, id: StreamId, len: u64) -> bool {
         let accepted = {
             let mut inner = self.inner.lock().expect("session");
             inner.bytes_in += len;
+            // §5: the same charge, attributed to the stream it arrived on, so
+            // the line's `bytes_in` and the rollup's are one number read twice.
+            if let Some(line) = inner.connects.get_mut(&id) {
+                line.bytes_in += len;
+            }
             self.byte_limit == 0 || inner.bytes_in <= self.byte_limit
         };
         // §3: the same bytes, counted per account for the rollup. Outside the
@@ -661,11 +693,78 @@ impl Session {
         accepted
     }
 
-    pub fn add_bytes_out(&self, len: u64) {
-        self.inner.lock().expect("session").bytes_out += len;
+    pub fn add_bytes_out(&self, id: StreamId, len: u64) {
+        {
+            let mut inner = self.inner.lock().expect("session");
+            inner.bytes_out += len;
+            if let Some(line) = inner.connects.get_mut(&id) {
+                line.bytes_out += len;
+            }
+        }
         if let (Some(meter), Some(account)) = (&self.cfg.usage, &self.account) {
             meter.bytes_out(&account.id, len);
         }
+    }
+
+    /// §5: this `CONNECT` opened a stream. The line is written when the stream
+    /// ends, because until then the byte counts are not the session's yet.
+    pub fn connect_line(&self, id: StreamId, dest: String) {
+        if self.cfg.usage_log.is_none() {
+            return;
+        }
+        let line = ConnectLine {
+            ts: crate::usage_log::rfc3339(crate::usage_log::unix_now()),
+            dest,
+            result: "ok".to_string(),
+            bytes_in: 0,
+            bytes_out: 0,
+        };
+        self.inner
+            .lock()
+            .expect("session")
+            .connects
+            .insert(id, line);
+    }
+
+    /// §5: this `CONNECT` was refused before a stream existed, so its line is
+    /// complete now and carries no bytes. The destination is the name as asked
+    /// and the port: nothing the refusal was about is written beyond the reason.
+    pub fn refused_line(&self, dest: String, reason: &str) {
+        let Some(log) = &self.cfg.usage_log else {
+            return;
+        };
+        log.line(crate::usage_log::Line {
+            ts: crate::usage_log::rfc3339(crate::usage_log::unix_now()),
+            account: self.account_id().map(str::to_string),
+            dest,
+            bytes_in: 0,
+            bytes_out: 0,
+            result: format!("refused:{reason}"),
+        });
+    }
+
+    /// §5: the stream was admitted and its origin never took it — a name that
+    /// did not resolve, a socket that refused or timed out. The line stays one
+    /// line and reports the refusal rather than an `ok` nobody earned.
+    pub fn note_dial_refusal(&self, id: StreamId, reason: &str) {
+        let mut inner = self.inner.lock().expect("session");
+        if let Some(line) = inner.connects.get_mut(&id) {
+            line.result = format!("refused:{reason}");
+        }
+    }
+
+    fn write_connect_line(&self, line: ConnectLine) {
+        let Some(log) = &self.cfg.usage_log else {
+            return;
+        };
+        log.line(crate::usage_log::Line {
+            ts: line.ts,
+            account: self.account_id().map(str::to_string),
+            dest: line.dest,
+            bytes_in: line.bytes_in,
+            bytes_out: line.bytes_out,
+            result: line.result,
+        });
     }
 
     /// §3: a stream this carrier refused, counted against the account the session
@@ -1106,9 +1205,9 @@ mod tests {
             class,
         };
         let bound = session(Some(account), 1_048_576);
-        assert!(bound.add_bytes_in(class.session_bytes));
+        assert!(bound.add_bytes_in(0, class.session_bytes));
         assert!(
-            !bound.add_bytes_in(1),
+            !bound.add_bytes_in(0, 1),
             "one byte past the class's number is spent"
         );
     }
@@ -1118,10 +1217,10 @@ mod tests {
     #[test]
     fn an_unauthenticated_session_keeps_the_process_quota() {
         let plain = session(None, 1_024);
-        assert!(plain.add_bytes_in(1_024));
-        assert!(!plain.add_bytes_in(1));
+        assert!(plain.add_bytes_in(0, 1_024));
+        assert!(!plain.add_bytes_in(0, 1));
         // And zero is still "off", not "nothing".
-        assert!(session(None, 0).add_bytes_in(u64::MAX));
+        assert!(session(None, 0).add_bytes_in(0, u64::MAX));
     }
 
     fn ledger(window: u32) -> RecvLedger {

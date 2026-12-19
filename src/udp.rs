@@ -63,6 +63,9 @@ pub async fn run(association: Association) {
     match dial(&association).await {
         Ok((socket, peer)) => forward(association, socket, peer).await,
         Err(refusal) => {
+            // §5: the association never reached its destination, so the line
+            // about its `CONNECT` reports the refusal rather than an `ok`.
+            session.note_dial_refusal(id, &refusal.reason);
             let _ = tx
                 .send(CarrierMsg::Reset {
                     id,
@@ -155,7 +158,9 @@ async fn forward(mut association: Association, socket: UdpSocket, peer: SocketAd
                 None | Some(StreamCtl::Fin) | Some(StreamCtl::Reset) => break None,
                 Some(StreamCtl::Datagram(bytes)) => {
                     idle.as_mut().reset(tokio::time::Instant::now() + silent);
-                    association.session.add_bytes_in(bytes.len() as u64);
+                    association
+                        .session
+                        .add_bytes_in(association.id, bytes.len() as u64);
                     if let Err(err) = socket.send(&bytes).await {
                         // The destination is gone in a way the socket knows
                         // about; a datagram itself is never an error.
@@ -206,6 +211,9 @@ async fn forward(mut association: Association, socket: UdpSocket, peer: SocketAd
     };
 
     if let Some(refusal) = ended {
+        association
+            .session
+            .note_dial_refusal(association.id, &refusal.reason);
         let _ = association
             .carrier_tx
             .send(CarrierMsg::Reset {

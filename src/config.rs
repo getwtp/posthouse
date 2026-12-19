@@ -209,6 +209,15 @@ pub struct Config {
     /// Where the rollup goes, when one is posted. Published on the card, because
     /// a deployment that forwards usage should say where to.
     pub usage_url: Option<String>,
+    /// The §5 reporting line: one line per `CONNECT`, kept in `dir` for
+    /// [`crate::usage_log::RETENTION`]. `None` is a relay that writes no line at
+    /// all — the default, because a deployment has to choose to keep a record
+    /// about the people who use it.
+    pub usage_log: Option<std::sync::Arc<crate::usage_log::Log>>,
+    /// The directory the line is kept in, when one is. Published on the card so
+    /// an operator reading it knows where to look and a reader knows what was
+    /// turned on, never anything about a connection.
+    pub usage_log_dir: Option<String>,
 }
 
 impl Default for Config {
@@ -274,6 +283,8 @@ impl Default for Config {
             deny: None,
             usage: None,
             usage_url: None,
+            usage_log: None,
+            usage_log_dir: None,
         }
     }
 }

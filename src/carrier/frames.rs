@@ -89,6 +89,15 @@ impl Conn {
         // function, whether it came from policy, a fault or a cap.
         if let Some(session) = &self.session {
             session.note_refusal();
+            // §5: a refused `CONNECT` is a line with no bytes in it. The
+            // destination is the one the `CONNECT` asked for — every policy
+            // refusal in `on_connect` passes through here, which is why the line
+            // is written here and not at ten call sites.
+            if matches!(&self.connect_dest, Some((pending, _)) if *pending == id) {
+                if let Some((_, dest)) = self.connect_dest.take() {
+                    session.refused_line(dest, reason);
+                }
+            }
         }
         self.ledgers.with(id, |ledger| ledger.reset(code));
         let reset = Bytes::from(codec::reset(id, code, reason));
@@ -227,6 +236,10 @@ impl Conn {
         // §6.5: a stream's protocol is fixed here, and every later frame is
         // judged against it.
         let is_udp = req.proto == wtp::wire::connect::UDP;
+        // §5: what a report about this `CONNECT` needs, recorded before the first
+        // check that can refuse it — the name and the port, and nothing else.
+        let dest = format!("{}:{}", req.host, req.port);
+        self.connect_dest = Some((id, dest.clone()));
         let limits = OpenStream {
             max_streams: self.limits.max_streams as usize,
             send_window: self.limits.init_stream_window,
@@ -364,6 +377,10 @@ impl Conn {
         // before this point — so it is one connect for the account, whichever
         // transport it uses.
         session.note_connect();
+        // §5: and the one line about it, written when the stream ends because
+        // that is when its byte counts are the session's.
+        self.connect_dest = None;
+        session.connect_line(id, dest);
         if is_udp {
             tokio::spawn(udp::run(udp::Association {
                 id,
@@ -433,7 +450,7 @@ impl Conn {
         // itself and made every rollup report double — so the number this
         // decides on is the number the card publishes, and the number the
         // front's ledger is fed.
-        if !session.add_bytes_in(len as u64) {
+        if !session.add_bytes_in(f.stream, len as u64) {
             return Err(Fatal::new(
                 THROTTLED,
                 "retry-after=60 session quota exceeded",

@@ -42,6 +42,11 @@ async fn main() {
     let expect: Option<u16> = flag(&args, "expect-version").and_then(|v| v.parse().ok());
     // Pull-only: read `--bytes` from an origin that streams them, without writing.
     let read_only = args.iter().any(|a| a == "--read-only");
+    // §1, §5: an account ticket to present in the `HELLO` token field. Without
+    // one this client can only probe an open relay, and §5's line names the
+    // account it was written for — so the probe that reads a line has to be able
+    // to say whose it is.
+    let ticket = flag(&args, "ticket").unwrap_or_default();
 
     // §3.5.1: the carrier is a WebSocket with subprotocol `wayfarer-transport`,
     // and the relay refuses an upgrade without it.
@@ -55,7 +60,10 @@ async fn main() {
         .await
         .expect("websocket connect");
 
-    let mut client = Client::new(Config::default());
+    let mut client = Client::new(Config {
+        token: ticket.into_bytes(),
+        ..Config::default()
+    });
     let hello = client.take_output();
     ws.send(Message::binary(hello)).await.expect("send hello");
 
