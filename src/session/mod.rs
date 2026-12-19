@@ -647,13 +647,40 @@ impl Session {
     /// The quota is the session's own: a ticket names a class, and the class's
     /// number travels with the session rather than with the process.
     pub fn add_bytes_in(&self, len: u64) -> bool {
-        let mut inner = self.inner.lock().expect("session");
-        inner.bytes_in += len;
-        self.byte_limit == 0 || inner.bytes_in <= self.byte_limit
+        let accepted = {
+            let mut inner = self.inner.lock().expect("session");
+            inner.bytes_in += len;
+            self.byte_limit == 0 || inner.bytes_in <= self.byte_limit
+        };
+        // §3: the same bytes, counted per account for the rollup. Outside the
+        // session's lock and after the quota decision, so the usage counter can
+        // never be what refuses a frame.
+        if let (Some(meter), Some(account)) = (&self.cfg.usage, &self.account) {
+            meter.bytes_in(&account.id, len);
+        }
+        accepted
     }
 
     pub fn add_bytes_out(&self, len: u64) {
         self.inner.lock().expect("session").bytes_out += len;
+        if let (Some(meter), Some(account)) = (&self.cfg.usage, &self.account) {
+            meter.bytes_out(&account.id, len);
+        }
+    }
+
+    /// §3: a stream this carrier refused, counted against the account the session
+    /// belongs to. `None` for an unauthenticated session, which no account owns.
+    pub fn note_refusal(&self) {
+        if let (Some(meter), Some(account)) = (&self.cfg.usage, &self.account) {
+            meter.refusal(&account.id);
+        }
+    }
+
+    /// §3: a `CONNECT` that opened a stream, counted once, against its account.
+    pub fn note_connect(&self) {
+        if let (Some(meter), Some(account)) = (&self.cfg.usage, &self.account) {
+            meter.connect(&account.id);
+        }
     }
 
     pub fn bytes(&self) -> (u64, u64) {
