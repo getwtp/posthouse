@@ -307,8 +307,8 @@ Flags: `--port`, `--host`, `--ports=443,80|any`, `--allow-private`,
 `--deny-hosts=LIST`, `--deny-hosts-file=FILE`, `--max-streams`, `--idle-ms`,
 `--grace-ms`, `--max-conn-per-ip`, `--threads`, `--wt-port`, `--wt-cert`,
 `--wt-key`, `--trusted-proxy=ADDR[/BITS]` (repeatable), `--ticket-key=KID:FILE`
-(repeatable), `--policy-port`, `--policy-host`, `--policy-file`,
-`--log-destinations=on|off`. `--help` prints
+(repeatable), `--session-byte-limit=BYTES`, `--usage-url=URL`, `--policy-port`,
+`--policy-host`, `--policy-file`, `--log-destinations=on|off`. `--help` prints
 the list and exits 0. A list file
 is one entry per line, commas allowed, `#` starts a comment; an entry this build
 cannot read stops the relay (exit 2) rather than starting it with a list other
@@ -471,10 +471,50 @@ posthouse --ticket-key=k1:/etc/posthouse/ticket.key --policy-port=8082 ...
 - **No key means no reading.** Without `--ticket-key` the `token` field is never
   opened, and the card says `tickets.verify: "off"` with `classes: null` — a
   class table nobody enforces would read as a promise.
+- **`--session-byte-limit=BYTES`** is the wall for a session with **no** class:
+  the number this deployment applies when no ticket named one. `0` (the default)
+  is off, which is every deployment before §3. A ticketed session always uses its
+  class's number, which is the one on the card and on the front's card too.
 - The daily byte budget and the 3-tickets-per-hour limit are the front's (§3); a
   relay that cannot see the day cannot enforce it. The relay's own wall is the
-  per-session byte limit above, and the usage rollup back to the front is a later
-  change.
+  per-session byte limit above; the day is the front's ledger, fed by the rollup
+  below.
+
+## Usage rollup: `--usage-url`
+
+The relay posts what it carried, per account, every 60 seconds. Usage flows
+relay → front and never the other way, so a relay that cannot reach the front is
+still a relay: a failed post is a line on stderr and a retry, never a refused
+carrier.
+
+```sh
+posthouse --ticket-key=k1:/etc/posthouse/ticket.key \
+          --usage-url=https://demo.vaultless.dev/api/usage ...
+# posthouse policy ... session_byte_limit=0 usage=https://demo.vaultless.dev/api/usage
+```
+
+One POST per account per window:
+
+```
+x-wayfarer-signature: v1.<kid>.<base64url(hmac_sha256(key, "rollup.v1.<kid>." + body))>
+{"account_id":"acct_…","bytes_in":812,"bytes_out":4096,"connects":1,"refusals":0,
+ "window_start":1797646800,"window_end":1797646860}
+```
+
+- **Signed with the ticket key**, so there is no second secret: the front verifies
+  with the bytes it already holds. `--usage-url` without `--ticket-key` stops the
+  relay (exit 2) rather than posting something the front is right to drop.
+- `bytes_in`/`bytes_out` are the session's own counters, counted per account
+  across every session it has. `connects` is a `CONNECT` that opened a stream;
+  `refusals` is every `RESET` this relay wrote.
+- **Bounded**: the counters live only for the window being collected, the map of
+  accounts has a ceiling above this process's own session cap, and the queue of
+  unsent windows holds 64 — an hour of posts. A front that is down for longer
+  costs the oldest windows, not memory.
+- **Backoff**: 1 s doubling to 60 s, and the held window is posted when the front
+  comes back. `cargo test --test usage` is the gate: a real carrier's bytes
+  arrive signed and counted, and a front answering 500 costs retries and no
+  refusals.
 
 ## The policy card
 

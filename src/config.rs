@@ -196,6 +196,13 @@ pub struct Config {
     /// `--ticket-key` (accounts-and-quotas.md §1). Empty is today's relay: the
     /// `token` field is never read and every session is unauthenticated.
     pub tickets: crate::ticket::Tickets,
+    /// What this relay carried, per account, for the window being collected
+    /// (§3). `None` is a relay that reports nothing: the counters are not kept
+    /// and no rollup is posted, and the card says so.
+    pub usage: Option<std::sync::Arc<crate::usage::Meter>>,
+    /// Where the rollup goes, when one is posted. Published on the card, because
+    /// a deployment that forwards usage should say where to.
+    pub usage_url: Option<String>,
 }
 
 impl Default for Config {
@@ -258,6 +265,8 @@ impl Default for Config {
             log_destinations: true,
             sources: crate::policy::Sources::default(),
             tickets: crate::ticket::Tickets::new(),
+            usage: None,
+            usage_url: None,
         }
     }
 }

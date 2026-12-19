@@ -161,6 +161,13 @@ fn main() {
         let key = posthouse::ticket::Key::read(kid, path).unwrap_or_else(|err| die(&err));
         cfg.tickets.push(key);
     }
+    // §3's wall, for a session with no class: a ticket's class supplies its own
+    // number (`--ticket-key` deployments), and this is the relay-wide default a
+    // deployment without classes can state. `0` is off, which is what every
+    // deployment ran before §3 existed.
+    if let Some(value) = opts.u64("session-byte-limit") {
+        cfg.session_byte_limit = value;
+    }
     // A3's policy knobs, so the gate can drive the bounds instead of trusting
     // them: the UDP port allowlist, the accepted datagram size, the association
     // cap, the rates and the idle timeout.
@@ -207,6 +214,7 @@ fn main() {
     cfg.sources.private_ranges = opts.present("allow-private");
     cfg.sources.trusted_proxies = opts.present("trusted-proxy");
     cfg.sources.ticket_keys = opts.present("ticket-key");
+    cfg.sources.session_byte_limit = opts.present("session-byte-limit");
     cfg.sources.connections_per_ip = opts.present("max-conn-per-ip");
     cfg.sources.streams_per_carrier = opts.present("max-streams");
     cfg.sources.session_grace_ms = opts.present("grace-ms");
@@ -219,6 +227,24 @@ fn main() {
         || opts.present("udp-session-rate")
         || opts.present("udp-out-rate")
         || opts.present("udp-idle-ms");
+
+    // §3: the rollup. A usage counter with nowhere to go is a counter that costs
+    // an allocation per frame for nothing, so the flag turns the counters on; a
+    // URL with no key to sign it with is refused, because an unsigned rollup is
+    // one the front is right to drop.
+    let usage_target = match opts.text("usage-url") {
+        None => None,
+        Some(url) => {
+            let Some(key) = cfg.tickets.first() else {
+                die("--usage-url needs a --ticket-key: a rollup is signed with the key a ticket is signed with");
+            };
+            let target = posthouse::usage::Target::parse(url, key.kid(), key.secret().to_vec())
+                .unwrap_or_else(|err| die(&err));
+            cfg.usage_url = Some(url.to_string());
+            cfg.usage = Some(std::sync::Arc::new(posthouse::usage::Meter::new()));
+            Some(target)
+        }
+    };
 
     // A certificate this relay would not use, and a declaration it would never
     // publish, are the same failure as a misspelled flag: the operator believes
@@ -315,6 +341,24 @@ fn main() {
             }
         });
 
+        // §3: the reporter is spawned before the listener, so a window that
+        // closes in the first minute has somewhere to go. It never blocks a
+        // carrier: a failed post is a log line and a retry.
+        if let (Some(target), Some(meter)) =
+            (usage_target, cfg.usage.as_ref().map(std::sync::Arc::clone))
+        {
+            println!(
+                "posthouse usage rollup to {} every {} s (signed kid {})",
+                target.host,
+                posthouse::usage::WINDOW.as_secs(),
+                target.kid
+            );
+            tokio::spawn(posthouse::usage::report(
+                meter,
+                target,
+                posthouse::usage::WINDOW,
+            ));
+        }
         let shared = Shared::new(cfg);
         if let Some((policy_listener, _, card)) = policy {
             tokio::spawn(async move { posthouse::policy::serve(policy_listener, card).await });
@@ -423,6 +467,18 @@ fn policy_line(
         cfg.udp_session_rate,
         cfg.udp_out_rate,
         cfg.udp_idle_timeout.as_millis(),
+    );
+    // §3: the two numbers a deployment gets from outside the flags it already
+    // prints — the wall for a session with no class, and where usage goes. Said
+    // here because neither is on the card: the card publishes policy a client is
+    // held to, and these are the operator's own bookkeeping.
+    let _ = write!(
+        line,
+        " session_byte_limit={} usage={}",
+        cfg.session_byte_limit,
+        cfg.usage_url
+            .as_deref()
+            .map_or_else(|| "off".to_string(), |url| url.to_string()),
     );
     if cfg.hosts.is_open() {
         line.push_str(

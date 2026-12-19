@@ -84,6 +84,12 @@ impl Conn {
     /// `RESET` is delivered even when the client's WebTransport stream for it has
     /// not arrived yet, because a refusal routinely beats it there.
     pub(crate) async fn refuse(&mut self, id: u32, code: u16, reason: &str) {
+        // §3: a refusal is a fact about the account, so it is counted here and
+        // nowhere else — every `RESET` this carrier writes passes through this
+        // function, whether it came from policy, a fault or a cap.
+        if let Some(session) = &self.session {
+            session.note_refusal();
+        }
         self.ledgers.with(id, |ledger| ledger.reset(code));
         let reset = Bytes::from(codec::reset(id, code, reason));
         self.write_ctl(id, reset).await;
@@ -354,6 +360,10 @@ impl Conn {
             opened.slot.send_window.clone(),
             opened.slot.gate.clone(),
         );
+        // §3: the stream really opened — every policy refusal above returned
+        // before this point — so it is one connect for the account, whichever
+        // transport it uses.
+        session.note_connect();
         if is_udp {
             tokio::spawn(udp::run(udp::Association {
                 id,

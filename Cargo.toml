@@ -48,6 +48,12 @@ serde_json = "1"
 hmac = "0.13"
 sha2 = "0.11"
 
+# The usage rollup's transport (§3): one HTTPS POST a minute, over the `rustls`
+# that `wtransport` already links, so this adds a stream wrapper and a root store
+# and not a second TLS stack or an HTTP client.
+tokio-rustls = "0.26"
+webpki-roots = "1"
+
 [features]
 # A counting global allocator for bench/profile's allocator measurement. Off by
 # default: it exists to count allocations per frame, not to time anything, and a

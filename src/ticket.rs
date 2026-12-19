@@ -94,6 +94,13 @@ impl Key {
     pub fn kid(&self) -> &str {
         &self.kid
     }
+
+    /// The key material, for the one other thing that signs with this deployment's
+    /// ticket key: the usage rollup (`crate::usage`). Not `pub` on the struct
+    /// field, so the redacted `Debug` above is the only accidental way out.
+    pub fn secret(&self) -> &[u8] {
+        &self.secret
+    }
 }
 
 /// Deliberately opaque: a `Debug` that printed the key would put the
@@ -158,6 +165,12 @@ impl Tickets {
         self.keys.iter().map(|key| key.kid()).collect()
     }
 
+    /// The key a rollup is signed with: the first configured, so a rotation keeps
+    /// one signer rather than two and the front verifies against the kid it holds.
+    pub fn first(&self) -> Option<&Key> {
+        self.keys.first()
+    }
+
     /// The account a `HELLO` token names, or `None` for anything this relay
     /// cannot stand behind: a missing ticket, a bad signature, an expired one,
     /// an unknown kid, an unknown class, or a shape that is not a ticket.
@@ -215,7 +228,10 @@ pub fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-fn hmac_sha256(secret: &[u8], message: &[u8]) -> [u8; 32] {
+/// The tag a ticket and a usage rollup are both signed with. `pub` because the
+/// rollup is signed with the same key and the same primitive, and a second HMAC
+/// written somewhere else is a second thing to get wrong.
+pub fn hmac_sha256(secret: &[u8], message: &[u8]) -> [u8; 32] {
     // `new_from_slice` on HMAC takes any key length; it is the key the operator
     // wrote, and a longer key is hashed to 32 bytes rather than refused.
     let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC takes a key of any length");
@@ -256,6 +272,28 @@ fn name_ok(name: &str) -> bool {
 }
 
 const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// base64url without padding — what this module decodes and what the usage
+/// rollup's signature is written in. The encoder lives beside the decoder so the
+/// two alphabets cannot be one character apart.
+pub fn b64url_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 4 / 3 + 4);
+    let mut accumulator = 0u32;
+    let mut bits = 0u32;
+    for &byte in bytes {
+        accumulator = (accumulator << 8) | byte as u32;
+        bits += 8;
+        while bits >= 6 {
+            bits -= 6;
+            out.push(B64URL[((accumulator >> bits) & 0x3f) as usize] as char);
+            accumulator &= (1 << bits) - 1;
+        }
+    }
+    if bits > 0 {
+        out.push(B64URL[((accumulator << (6 - bits)) & 0x3f) as usize] as char);
+    }
+    out
+}
 
 /// base64url without padding, the encoding a ticket's signature travels in. No
 /// dependency: this is the only decoding this binary does, and a decoder that

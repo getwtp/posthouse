@@ -40,6 +40,8 @@ enum Kind {
     /// `--name=ADDR|ADDR/BITS`, an address or a block. Repeatable: a trust
     /// list is a set, and one deployment can sit behind more than one proxy.
     AddrNet,
+    /// `--name=URL`, an http:// or https:// endpoint.
+    Url,
     /// `--name=KID:PATH`, a key name and the file its bytes are in. Repeatable:
     /// two keys at once is how a rotation is a deploy rather than a flag day.
     KeyFile,
@@ -56,6 +58,7 @@ impl Kind {
             Kind::U16 => "a number between 0 and 65535",
             Kind::U32 | Kind::U64 | Kind::Usize => "a whole number",
             Kind::Ports => "any, or a comma-separated list of port numbers",
+            Kind::Url => "an http:// or https:// URL",
             Kind::Addr => "an IPv4 or IPv6 address",
             Kind::AddrNet => "an address or address/prefix, e.g. 10.60.1.2 or 10.60.0.0/16",
             Kind::KeyFile => "a kid and a file path, e.g. k1:/etc/posthouse/ticket.key",
@@ -76,6 +79,7 @@ impl Kind {
             Kind::List => format!("--{name}=LIST"),
             Kind::File => format!("--{name}=FILE"),
             Kind::Ports => format!("--{name}=any|PORT,..."),
+            Kind::Url => format!("--{name}=URL"),
             Kind::Addr => format!("--{name}=ADDR"),
             Kind::AddrNet => format!("--{name}=ADDR[/BITS]"),
             Kind::KeyFile => format!("--{name}=KID:FILE"),
@@ -186,6 +190,16 @@ const FLAGS: &[Flag] = &[
         name: "ticket-key",
         kind: Kind::KeyFile,
         help: "account-ticket key as KID:FILE, 0600; repeatable (default none)",
+    },
+    Flag {
+        name: "session-byte-limit",
+        kind: Kind::U64,
+        help: "bytes one session without a ticket may move inbound; 0 is off (default 0)",
+    },
+    Flag {
+        name: "usage-url",
+        kind: Kind::Url,
+        help: "where the signed 60 s usage rollup is posted, e.g. https://front/api/usage",
     },
     Flag {
         name: "udp-ports",
@@ -490,6 +504,19 @@ fn store(kind: Kind, flag: &'static str, value: &str) -> Result<Stored, Failure>
                 Ok(Stored::Text(value.to_string()))
             }
         }
+        // Checked here and not only where it is parsed: a flag this binary reads is
+        // refused by the command line, so the refusal names the flag and not
+        // whichever line of `main` got to it first.
+        Kind::Url => {
+            let ok = (value.starts_with("https://") || value.starts_with("http://"))
+                && value.len() > "https://".len()
+                && !value.contains(char::is_whitespace);
+            if ok {
+                Ok(Stored::Text(value.to_string()))
+            } else {
+                Err(bad())
+            }
+        }
         Kind::AddrNet => Net::parse(value).map(Stored::Net).map_err(|_| bad()),
         // Split at the first colon, so a Windows path's own `C:` stays in the
         // path rather than being read as part of the kid.
@@ -556,6 +583,7 @@ mod tests {
                 Kind::AddrNet => "10.60.1.2",
                 Kind::KeyFile => "k1:/etc/posthouse/ticket.key",
                 Kind::List | Kind::File => "x",
+                Kind::Url => "https://demo.example/api/usage",
                 _ => "1",
             };
             let line = args(&[&format!("--{}={value}", flag.name)]);
