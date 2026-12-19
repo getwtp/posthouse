@@ -226,9 +226,24 @@ struct Inner {
     udp_ingress: Bucket,
     /// §5: one entry per `CONNECT` that has been admitted and has not ended,
     /// carrying what a report needs about it and the bytes it has moved. Both go
-    /// away together: the line is written from this entry when the stream ends,
-    /// and a stream that never opened has no entry at all.
+    /// away together: the line is written from this entry when the stream's
+    /// bytes can no longer change, and a stream that never opened has no entry.
     connects: HashMap<StreamId, ConnectLine>,
+    /// §5: streams that ended while their carrier still had bytes queued for
+    /// them. The line is written when that carrier has written its `FIN` — or
+    /// dropped the stream with a `RESET`, or the session has gone — because a
+    /// line written at the stream's end would miss the bytes the client received
+    /// last, which is exactly the disagreement between a line and a rollup that
+    /// §5 forbids. Measured before this existed: 179 bytes to the client, and
+    /// `bytes_out=0` in the line for the same CONNECT.
+    ended: HashMap<StreamId, ConnectLine>,
+    /// §5: streams whose carrier finished writing for them *before* the stream
+    /// task reached `end_stream`. The two run as different tasks, so either order
+    /// happens — CI caught the order this machine never produced, where the
+    /// carrier wrote its `FIN` first and the line waited for a stream end that
+    /// had already passed. An id here says "the carrier is done with this one",
+    /// and `end_stream` writes the line the moment it arrives.
+    finished: std::collections::HashSet<StreamId>,
 }
 
 /// §5: what one admitted `CONNECT` will say when its stream ends. `result` starts
@@ -303,6 +318,11 @@ pub fn retention_reason(cap: usize) -> String {
     format!("session retention cap ({cap} bytes)")
 }
 
+/// §5's bound on lines waiting for their carrier to finish: far above the
+/// carriers × streams a session can hold at once, so it never binds on a live
+/// session and cannot be the thing that grows without one.
+const ENDED_LINES: usize = 512;
+
 /// §7.4's reason for a stream that arrives at a resume retaining more than the
 /// window it would resume into. It names both numbers, so a client sees that this
 /// relay's retention limit ended the stream and not its own offset.
@@ -354,6 +374,8 @@ impl Session {
                 generation: 0,
                 udp_ingress,
                 connects: HashMap::new(),
+                ended: HashMap::new(),
+                finished: std::collections::HashSet::new(),
             }),
         }
     }
@@ -550,9 +572,39 @@ impl Session {
     /// asked to replay, so its bytes are the session's budget back, not memory
     /// held for an answer that cannot come.
     pub fn end_stream(&self, id: StreamId) {
-        let line = {
+        let mut spill = None;
+        {
             let mut inner = self.inner.lock().expect("session");
-            let line = inner.connects.remove(&id);
+            // §5: the stream is over, but its line is not final yet — a carrier
+            // may still be writing bytes the client has not received. It moves
+            // to `ended` and is written when that carrier says it has finished
+            // (or the session does).
+            if let Some(line) = inner.connects.remove(&id) {
+                let mut line = Some(line);
+                // The carrier may have finished with this stream before its task
+                // reached here: then the line is complete already.
+                if inner.finished.remove(&id) {
+                    if let Some(slot) = inner.streams.remove(&id) {
+                        if let Some(carrier) = inner.carriers.get(&slot.carrier) {
+                            carrier.streams.fetch_sub(1, Ordering::Relaxed);
+                        }
+                        slot.ledger.lock().expect("ledger").clear();
+                        slot.route.close();
+                    }
+                    spill = line.take();
+                } else if inner.ended.len() >= ENDED_LINES {
+                    // A session with this many ended-but-unwritten lines has
+                    // carriers that are not finishing streams: write the oldest
+                    // rather than grow, because a line that is a few bytes short
+                    // is worth more than an unbounded map.
+                    if let Some(oldest) = inner.ended.keys().next().copied() {
+                        spill = inner.ended.remove(&oldest);
+                    }
+                }
+                if let Some(line) = line {
+                    inner.ended.insert(id, line);
+                }
+            }
             if let Some(slot) = inner.streams.remove(&id) {
                 if let Some(carrier) = inner.carriers.get(&slot.carrier) {
                     carrier.streams.fetch_sub(1, Ordering::Relaxed);
@@ -560,11 +612,29 @@ impl Session {
                 slot.ledger.lock().expect("ledger").clear();
                 slot.route.close();
             }
-            line
+        }
+        if let Some(line) = spill {
+            self.write_connect_line(line);
+        }
+    }
+
+    /// §5: this stream's carrier has written everything it is going to write for
+    /// it — a `FIN`, or a `RESET` that drops the rest. The line is complete now.
+    pub fn finish_line(&self, id: StreamId) {
+        let line = {
+            let mut inner = self.inner.lock().expect("session");
+            match inner.ended.remove(&id) {
+                Some(line) => Some(line),
+                None => {
+                    // Not ended yet: remember that the carrier is done, so the
+                    // line goes out the moment `end_stream` runs.
+                    if inner.connects.contains_key(&id) {
+                        inner.finished.insert(id);
+                    }
+                    None
+                }
+            }
         };
-        // §5: the stream is over, so the line about its `CONNECT` is complete.
-        // Written outside the lock: the writer only queues it, but a lock held
-        // across anything that can fail is a lock held for someone else's I/O.
         if let Some(line) = line {
             self.write_connect_line(line);
         }
@@ -681,6 +751,8 @@ impl Session {
             // the line's `bytes_in` and the rollup's are one number read twice.
             if let Some(line) = inner.connects.get_mut(&id) {
                 line.bytes_in += len;
+            } else if let Some(line) = inner.ended.get_mut(&id) {
+                line.bytes_in += len;
             }
             self.byte_limit == 0 || inner.bytes_in <= self.byte_limit
         };
@@ -698,6 +770,8 @@ impl Session {
             let mut inner = self.inner.lock().expect("session");
             inner.bytes_out += len;
             if let Some(line) = inner.connects.get_mut(&id) {
+                line.bytes_out += len;
+            } else if let Some(line) = inner.ended.get_mut(&id) {
                 line.bytes_out += len;
             }
         }
@@ -792,17 +866,34 @@ impl Session {
     }
 
     fn set_closed(&self) -> bool {
-        let mut inner = self.inner.lock().expect("session");
-        let first = !inner.closed;
-        inner.closed = true;
-        inner.carriers.clear();
-        // A stream waiting for a carrier that will never come is told, rather
-        // than left parked on a session that no longer exists.
-        for slot in inner.streams.values() {
-            slot.route.close();
+        let mut left = Vec::new();
+        let first = {
+            let mut inner = self.inner.lock().expect("session");
+            let first = !inner.closed;
+            inner.closed = true;
+            inner.carriers.clear();
+            // A stream waiting for a carrier that will never come is told, rather
+            // than left parked on a session that no longer exists.
+            for slot in inner.streams.values() {
+                slot.route.close();
+            }
+            inner.streams.clear();
+            inner.retained.clear();
+            // §5: a session that is going writes the lines its carriers never
+            // finished, with the bytes they had reached. A line a few bytes short
+            // is worth more than no line at all for a CONNECT that happened.
+            for (id, line) in inner.connects.drain() {
+                left.push((id, line));
+            }
+            for (id, line) in inner.ended.drain() {
+                left.push((id, line));
+            }
+            inner.finished.clear();
+            first
+        };
+        for (_, line) in left {
+            self.write_connect_line(line);
         }
-        inner.streams.clear();
-        inner.retained.clear();
         first
     }
 
@@ -1192,6 +1283,59 @@ mod tests {
             ..crate::Config::default()
         });
         Session::new(1, IpAddr::V4(Ipv4Addr::LOCALHOST), 2, cfg, account)
+    }
+
+    /// §5: the two tasks that decide a line's last byte — the stream task, which
+    /// ends the stream, and the carrier, which writes the bytes — run in either
+    /// order, and both orders must produce exactly one line with the same counts.
+    ///
+    /// The second order is the one a machine's scheduler can hide: the carrier
+    /// writes the stream's `FIN` and says so before the stream task has reached
+    /// `end_stream`. That order shipped a line that never appeared at all until
+    /// CI ran it, which is why it is a test here rather than a hope about
+    /// scheduling.
+    #[test]
+    fn one_line_however_the_carrier_and_the_stream_task_interleave() {
+        for carrier_first in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "posthouse-line-order-{}-{carrier_first}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let log = crate::usage_log::Log::open(&dir).expect("log");
+            let cfg = Arc::new(crate::Config {
+                usage_log: Some(Arc::clone(&log)),
+                usage_log_dir: Some(dir.display().to_string()),
+                ..crate::Config::default()
+            });
+            let session = Session::new(1, IpAddr::V4(Ipv4Addr::LOCALHOST), 2, cfg, None);
+            session.connect_line(7, "web.dev:80".to_string());
+            session.add_bytes_out(7, 179);
+            if carrier_first {
+                session.finish_line(7);
+                session.end_stream(7);
+            } else {
+                session.end_stream(7);
+                session.finish_line(7);
+            }
+            log.sync();
+            let text = std::fs::read_dir(&dir)
+                .expect("dir")
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "log"))
+                .map(|entry| std::fs::read_to_string(entry.path()).expect("read"))
+                .collect::<String>();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(
+                text.lines().filter(|line| !line.trim().is_empty()).count(),
+                1,
+                "carrier_first={carrier_first}: exactly one line, got {text:?}"
+            );
+            assert!(
+                text.contains("bytes_out=179"),
+                "carrier_first={carrier_first}: the bytes the client received are in the line: {text:?}"
+            );
+        }
     }
 
     /// §1, §3: the session's inbound wall is the class's number, and it is the

@@ -324,6 +324,87 @@ fn aged(dir: &Path, name: &str, age: Duration) {
         .expect("set mtime");
 }
 
+/// The bytes a carrier writes *after* the stream task has seen the origin's EOF
+/// are still the stream's, and they are the ones a report is about.
+///
+/// Found in production, not by reasoning: two CONNECTs to `web.dev:80` returned
+/// 179 bytes each, and both lines said `bytes_out=0` while the relay's windows
+/// said 179 and the day's ledger said 358. The line was written when the stream
+/// task saw EOF — before the carrier had pumped the bytes it was holding — so a
+/// line and a rollup disagreed about the same CONNECT, which is the one thing
+/// §5 says they cannot do. The line is now written when the carrier writes the
+/// stream's `FIN` (or drops it with a `RESET`, or the session goes), which is
+/// when its byte counts are final.
+///
+/// This test would have failed before that fix: 179 bytes reached the client and
+/// the line said zero.
+#[tokio::test]
+async fn a_body_written_at_end_of_stream_is_in_the_line() {
+    let temp = Temp::new("eof-body");
+    let log = Log::open(temp.path()).expect("log");
+    let cfg = configured(temp.path(), Arc::clone(&log));
+    let relay = start(cfg).await;
+    // An origin that answers with 179 bytes and closes at once: the shape
+    // web.dev:80 has when it is sent 4 KiB of non-HTTP.
+    let payload = vec![b'x'; 179];
+    let port = support::source(payload.clone()).await;
+
+    let mut carrier = Carrier::open(relay.addr).await;
+    carrier
+        .hello_ticket(
+            b"",
+            &ticket("acct-ffffffffffffffffffffffff", "free"),
+            &caps(false),
+        )
+        .await;
+    carrier
+        .send(&connect_named(1, "127.0.0.1", Some([127, 0, 0, 1]), port))
+        .await;
+    carrier.send(&support::fin(1)).await;
+    let mut received = 0;
+    for _ in 0..8 {
+        let frames = carrier.read().await;
+        for frame in &frames {
+            if frame.kind == wtp::frame::DATA {
+                received += frame.payload.len();
+            }
+        }
+        if frames
+            .iter()
+            .any(|frame| frame.kind == wtp::frame::FIN && frame.stream == 1)
+        {
+            break;
+        }
+    }
+    assert_eq!(received, payload.len(), "the client received the body");
+    carrier.lose().await;
+
+    // Two tasks decide when the line exists — the carrier that writes the
+    // stream's `FIN` and the stream task that ends it — and this test is a third,
+    // reading the file the moment the client has the `FIN`. On Linux the order
+    // is carrier-first: `finish_line` runs, parks the line waiting for
+    // `end_stream`, and the file stays empty until that task has finished
+    // handing the `FIN` to a route the test has already torn down. So the line is
+    // waited for, not assumed present; one that never arrives still fails here,
+    // and its bytes are still asserted against what the client received.
+    let mut found = Vec::new();
+    for _ in 0..200 {
+        log.sync();
+        found = lines(temp.path());
+        if !found.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(found.len(), 1, "{found:?}");
+    let (_, line) = &found[0];
+    assert_eq!(
+        field(line, "bytes_out"),
+        payload.len().to_string(),
+        "the line carries the bytes the client received: {line}"
+    );
+}
+
 #[test]
 fn a_file_past_the_window_is_deleted_and_one_inside_it_is_kept() {
     let temp = Temp::new("prune");
