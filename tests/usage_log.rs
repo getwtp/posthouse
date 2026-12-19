@@ -379,10 +379,25 @@ async fn a_body_written_at_end_of_stream_is_in_the_line() {
     assert_eq!(received, payload.len(), "the client received the body");
     carrier.lose().await;
 
-    log.sync();
-    let lines = lines(temp.path());
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    let (_, line) = &lines[0];
+    // Two tasks decide when the line exists — the carrier that writes the
+    // stream's `FIN` and the stream task that ends it — and this test is a third,
+    // reading the file the moment the client has the `FIN`. On Linux the order
+    // is carrier-first: `finish_line` runs, parks the line waiting for
+    // `end_stream`, and the file stays empty until that task has finished
+    // handing the `FIN` to a route the test has already torn down. So the line is
+    // waited for, not assumed present; one that never arrives still fails here,
+    // and its bytes are still asserted against what the client received.
+    let mut found = Vec::new();
+    for _ in 0..200 {
+        log.sync();
+        found = lines(temp.path());
+        if !found.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(found.len(), 1, "{found:?}");
+    let (_, line) = &found[0];
     assert_eq!(
         field(line, "bytes_out"),
         payload.len().to_string(),
