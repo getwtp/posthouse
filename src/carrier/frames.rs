@@ -103,6 +103,11 @@ impl Conn {
         let reset = Bytes::from(codec::reset(id, code, reason));
         self.write_ctl(id, reset).await;
         self.link.retire(id);
+        // §5: a reset is the end of this stream, and whatever this carrier held
+        // for it is dropped rather than written — so the line is complete here.
+        if let Some(session) = &self.session {
+            session.finish_line(id);
+        }
     }
 
     pub(crate) async fn on_frame(&mut self, f: codec::Frame<'_>) -> Result<(), Fatal> {

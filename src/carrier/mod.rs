@@ -586,6 +586,13 @@ impl Conn {
                     // releasing it here is what keeps the rotation bounded.
                     self.link.finish_stream(id);
                     self.sched.close(id);
+                    // §5: everything this stream will ever carry has now been
+                    // written, so its reporting line is complete — the queued
+                    // bytes above included, which a line written when the stream
+                    // task saw EOF would have missed.
+                    if let Some(session) = &self.session {
+                        session.finish_line(id);
+                    }
                     continue;
                 }
             };
@@ -623,6 +630,9 @@ impl Conn {
             self.ledgers.with(id, |ledger| ledger.relay_fin());
             self.link.finish_stream(id);
             self.sched.close(id);
+            if let Some(session) = &self.session {
+                session.finish_line(id);
+            }
         }
         self.link.flush().await
     }
