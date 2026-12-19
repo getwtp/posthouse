@@ -1,6 +1,6 @@
 [package]
 name = "posthouse"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2021"
 description = "The production Wayfarer relay: a native server state machine over the wtp wire codec."
 license = "AGPL-3.0-only"

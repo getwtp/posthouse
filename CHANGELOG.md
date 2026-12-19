@@ -1,5 +1,185 @@
 # Changelog
 
+## 0.1.7 — a published byte limit stops being half of itself, and the relay verifies the account a front signs
+
+**`session_bytes` was charged twice for every byte a client sent, so a limit the
+card published as 512 MiB stopped the session at 256 MiB of traffic and fed the
+front's daily ledger exactly double.** That is the defect this release is for, and
+it is the one a deployment is already running: measured on the live relay at
+`f0afc97`, a client wrote 268,566,427 bytes and the relay's own counters totalled
+536,936,549 for that session — the carrier charged each `DATA` byte on arrival and
+the stream task charged the same byte again as it wrote it to the origin. The
+arrival is the move; the write to the origin is the same byte. The charge stays
+where the byte arrives, which is also the only place that can refuse — the forward
+path never read `add_bytes_in`'s answer, so its second charge could inflate the
+count but never end a session cleanly
+([#51](https://github.com/getwtp/posthouse/pull/51)).
+
+**A relay upgrading from 0.1.6 starts enforcing the limit it published.** The
+double charge was latent on 0.1.6, because it had no flag for a session byte limit
+and that number defaulted to off; the commits after it turned the number on — the
+`free` class's 512 MiB — and carried the double charge with them, so the deployed
+line published one number and enforced half of it. This release ships both: 512
+MiB is 512 MiB of session inbound, and a rollup reports the bytes a session moved
+rather than twice them. An operator who upgrades from 0.1.6 and sets
+`--session-byte-limit` or `--ticket-key` meets the number exactly as the card
+states it.
+
+**Who this release changes behaviour for.** A deployment that configures nothing
+behaves as it did: without `--ticket-key` the `HELLO` `token` field is never
+opened, every session is unauthenticated, and no usage is counted or posted. What
+changes is for a deployment that runs an account front: `--ticket-key` makes it
+verify tickets and hold a session to its class's numbers, `--usage-url` makes it
+post what it carried per account, and `--session-byte-limit` gives a session with
+no class a wall of its own.
+
+### An account ticket, verified locally (§1)
+
+**A ticket a front signs is verified here, with no database and no callout on the
+admission path, and the session it admits is bound to an account and a quota
+class** ([#49](https://github.com/getwtp/posthouse/pull/49)). It travels in the
+`HELLO` `token` field — a slot draft 01 §4.1 already has, which every client wrote
+empty before this — so there is no new frame, no new field and no change to
+admission order.
+
+```
+v1.<kid>.<account_id>.<quota_class>.<exp_unix>.<base64url(hmac_sha256(key, fields-before-signature))>
+```
+
+- `--ticket-key=KID:FILE`, repeatable. A key file that is not a file, is shorter
+  than 32 bytes, or is readable or writable by another account stops the relay
+  before it binds (0600 on unix), and so does the same kid given twice — that one
+  is answered before any file is read, so the message names the duplicate rather
+  than whichever file happens to be short. Two keys at once is deliberate: a
+  rotation is a deploy of the front and then a deploy of the relay, not a flag day.
+- Anything that does not verify — a bad signature, an expiry that has passed, a
+  `kid` this relay does not hold, a class it does not serve — is **not an error**:
+  it is the same fresh, unauthenticated session a bad session token gets, answered
+  with a normal `HELLO`. An answer that said which check failed would tell a forger
+  which guess was closest.
+- **The class is a name, never a number.** The numbers are this relay's
+  (`src/config.rs`) and are published on the card, so a client that edited a number
+  inside its own signed ticket is still admitted under this relay's:
+
+  | Class | Carriers per account | Streams per carrier | Session inbound bytes |
+  |---|---|---|---|
+  | `free` | 2 | 8 | 512 MiB |
+
+  A name this build does not hold is refused rather than defaulted: `paid` is
+  absent until there is paid traffic, and `anonymous` is not a class, because a
+  session that presents no ticket is not one.
+- **What a verified ticket binds.** For the session's whole life it carries the
+  account id and its class's numbers: `streams_per_carrier` is announced in
+  `HELLO` and enforced at `CONNECT`, and live carriers are counted **per
+  account**, across every address the account uses — on a deployment behind a
+  proxy, where one address is the whole internet, this is the only per-client
+  limit with a meaning. A carrier that joins a session presents the same account
+  and class or none, because a token moves a session forward and does not change
+  who it is. A carrier past the class's count is refused `THROTTLED` with a retry
+  hint: that carrier's handshake ends and nothing else, and whoever meets it
+  already holds a valid ticket for the account.
+- **No key means no reading.** Without `--ticket-key` the field is never opened,
+  and the card says `tickets.verify: "off"` with `classes: null`, because a class
+  table nobody enforces would read as a promise.
+
+`tests/ticket.rs` is the gate, through the wire: a valid ticket binds a session to
+its account and class; a ticket with one field edited, an expired one, an unknown
+kid and a foreign key are all strangers; a peer that sends no ticket behaves
+exactly as it did before accounts existed; the per-account cap counts an account
+across addresses; and a ticket key another account can read is refused at startup.
+
+### Usage, per account, in a signed 60 s rollup (§3)
+
+**The relay posts what it carried, per account, every 60 seconds**
+([#50](https://github.com/getwtp/posthouse/pull/50)). `--usage-url=URL` turns the
+counters on. `--usage-url` without `--ticket-key` stops the relay (exit 2), because
+an unsigned rollup is one the front is right to drop.
+
+```
+x-wayfarer-signature: v1.<kid>.<base64url(hmac_sha256(key, "rollup.v1.<kid>." + body))>
+{"account_id":"acct_…","bytes_in":812,"bytes_out":4096,"connects":1,"refusals":0,
+ "window_start":1797646800,"window_end":1797646860}
+```
+
+- **Signed with the ticket key**, under its own `rollup.v1.<kid>.` purpose prefix,
+  so there is no second secret and a ticket's signature cannot be presented as a
+  rollup. `bytes_in`/`bytes_out` are the session's own counters, counted per
+  account across every session it has; `connects` is a `CONNECT` that opened a
+  stream; `refusals` is every `RESET` this relay wrote, counted in the one place a
+  carrier writes one.
+- **Bounded, and never on the admission path.** The counters live only for the
+  window being collected, the account map has a ceiling above this process's own
+  session cap, and the outbox holds 64 windows — an hour of posts. A front that is
+  down for longer costs the oldest windows, not memory. A failed post is a line on
+  stderr and a backoff of 1 s doubling to 60 s, and admission never waits on one.
+- **`--session-byte-limit=BYTES`** is the wall for a session with **no** class:
+  the number this deployment applies when no ticket named one. `0`, the default,
+  is off, which is what every deployment ran before §3. A ticketed session always
+  uses its class's number, which is the one on the card and on the front's card
+  too.
+
+`tests/usage.rs` carries a real carrier's bytes into a signed and counted rollup,
+and holds a front that answers 500 to retries with no refused carrier.
+
+### Each inbound byte is charged once (#51)
+
+- The charge is where the byte arrives, and `tests/quota.rs` is the regression: a
+  session just over halfway through its quota is still alive once the echo proves
+  those bytes reached the origin, and is throttled at that point on the parent. A
+  relay that charged twice fails the first half; one that charged nothing fails the
+  second.
+- One existing test changed shape, and its old assertion was the defect written
+  down: `tests/resume.rs` charged "both the arrival and the delivery of a byte" on
+  purpose, which is exactly the double count this release removes. It keeps its
+  real claim — a session's spent quota survives the carrier that spent it — with
+  4000 + 2000 bytes against a 5000 limit.
+
+### The card and the startup line say what a deployment verifies
+
+- The policy card gains `tickets`: `verify` (`on`/`off`), the kids accepted, and
+  each class's numbers, with the `source` of the key list. `classes` is `null`
+  where nothing is verified. The HTML rendering gains "Account tickets" and "Quota
+  classes" rows.
+- The startup policy line gains `session_byte_limit=` and `usage=`. Neither is on
+  the card, because the card publishes policy a client is held to and these two are
+  the operator's own bookkeeping.
+- A value that does not parse is still a refusal that names its flag:
+  `--usage-url` must be an `http://` or `https://` URL, and a `--ticket-key` is
+  split at the first colon, so a Windows path's own `C:` stays in the path rather
+  than being read as part of the kid.
+
+### What did not change
+
+- **No wire change.** No frame, field, code or vector moves, and
+  `tests/vectors.json` is untouched. A ticket rides in the `HELLO` `token` field
+  that every client already sends empty, so a client that sends none is unchanged.
+- **No pin moves.** `wtp` stays at tag `v1.11.2`.
+- **One new crate, on the admission path and not the data path**: `hmac` 0.13 over
+  the `sha2` 0.11 `wtransport` already links, so the tree gains one crate and no
+  second digest implementation, and it is checked once per carrier. README's
+  dependency table carries the row and the fallback.
+- Every default an operator never touched is the one 0.1.6 published: ports, caps,
+  retention, idle timers, and no session byte limit.
+
+### Does not contain
+
+- **A paid class.** `paid` is absent until there is paid traffic; a ticket naming
+  it is refused rather than defaulted, and the card publishes no row for it.
+- **The front's ledger rules.** The relay reports what it carried, per account;
+  turning those rows into a day's budget, and the three-tickets-per-hour limit,
+  stay the front's (§3). A relay whose rollups never arrive costs the front its
+  counters, not the relay its session limit.
+- **The open issues this release does not touch.**
+  [posthouse#13](https://github.com/getwtp/posthouse/issues/13),
+  [#16](https://github.com/getwtp/posthouse/issues/16),
+  [#23](https://github.com/getwtp/posthouse/issues/23),
+  [#35](https://github.com/getwtp/posthouse/issues/35),
+  [#36](https://github.com/getwtp/posthouse/issues/36) and
+  [#37](https://github.com/getwtp/posthouse/issues/37) are not changed by it, and
+  nothing here claims they are.
+- **The interop matrix and the browser-over-WebTransport gate**, which live in the
+  contract repository and run there against this tag.
+
 ## 0.1.6 — a stream's queued bytes are charged where they are queued, and a dead carrier's channel no longer skips them
 
 **A `Data` message sitting in a carrier's channel when that carrier died was
