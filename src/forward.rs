@@ -162,7 +162,6 @@ async fn forward(mut stream: Stream, socket: TcpStream) {
             ctl = stream.ctl.recv() => match ctl {
                 None => break,
                 Some(StreamCtl::Data(bytes)) => {
-                    stream.session.add_bytes_in(bytes.len() as u64);
                     match writer.write_all(&bytes).await {
                         Ok(()) => {
                             // The window the client is owed follows what this

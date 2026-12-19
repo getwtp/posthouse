@@ -121,6 +121,53 @@ async fn a_session_spends_its_byte_quota_and_the_carrier_is_throttled_not_droppe
     );
 }
 
+/// The quota counts what the session carried, once.
+///
+/// The forward path used to count each byte a second time as it wrote them to
+/// the origin, so a class's published `session_bytes` meant half of itself and
+/// every rollup reported double. This sends a little over half the limit, waits
+/// for the echo that proves those bytes reached the origin (and so were counted
+/// there too), and then sends one more frame: with the second count in place the
+/// third frame's arrival takes the session past its limit and it is throttled;
+/// with one count it is still well inside, and the session carries on.
+#[tokio::test]
+async fn a_session_s_bytes_are_counted_once_so_its_quota_means_what_it_says() {
+    let limit = 64 * 1024;
+    let relay = start(cfg(limit)).await;
+    let origin = echo().await;
+    let mut carrier = Carrier::open(relay.addr).await;
+    carrier.hello(&[], &caps(false)).await;
+
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let _ = ip;
+    carrier
+        .send(&connect_named(1, "127.0.0.1", Some([127, 0, 0, 1]), origin))
+        .await;
+    // 33_000 of a 65_536 limit: past the halfway mark, so a second count of the
+    // same bytes crosses it.
+    carrier.send(&data(1, &vec![0x5a; 33_000])).await;
+    let echoed = carrier.read_until(frame::DATA).await;
+    assert!(
+        echoed
+            .iter()
+            .any(|f| f.kind == frame::DATA && f.payload.len() > 1000),
+        "the origin never echoed the first frame, so nothing was forwarded: {echoed:?}"
+    );
+
+    carrier.send(&data(1, b"one more")).await;
+    let frames = carrier
+        .read_quiet(std::time::Duration::from_millis(800))
+        .await;
+    assert!(
+        frames.iter().all(|f| f.kind != frame::ERROR),
+        "a session just over halfway through its quota was throttled, so its bytes are counted twice: {frames:?}"
+    );
+    assert!(
+        frames.iter().any(|f| f.kind == frame::DATA),
+        "the stream is still carrying bytes: {frames:?}"
+    );
+}
+
 /// A ticket's class supplies the session's number, and it replaces the
 /// process-wide default rather than being the smaller of the two: the same 8 KiB
 /// that ended the session above is nothing to a `free` session.
