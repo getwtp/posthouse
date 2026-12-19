@@ -427,6 +427,12 @@ impl Conn {
         self.debit(&slot, len)?;
         // §7.2: the offset the peer must resume sending from.
         slot.ledger.lock().expect("ledger").received(len);
+        // §3: the one place a session's inbound bytes are counted. The forward
+        // path used to count the same bytes again as it wrote them to the
+        // origin, which made a class's published `session_bytes` mean half of
+        // itself and made every rollup report double — so the number this
+        // decides on is the number the card publishes, and the number the
+        // front's ledger is fed.
         if !session.add_bytes_in(len as u64) {
             return Err(Fatal::new(
                 THROTTLED,

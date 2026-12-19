@@ -95,9 +95,9 @@ async fn the_session_quota_survives_the_carrier_that_spent_it() {
     let relay = start(Config {
         allow_private: true,
         allow_ports: None,
-        // Both the arrival and the delivery of a byte are charged (the carrier
-        // counts what came in, the stream task what the origin took), so this
-        // limit is reached by 2500 bytes on the wire.
+        // Charged once, where the bytes arrive: 4000 here and 2000 on the next
+        // carrier is 6000 against a 5000 limit, and neither carrier alone would
+        // reach it.
         session_byte_limit: 5_000,
         ..Config::default()
     })
@@ -106,14 +106,14 @@ async fn the_session_quota_survives_the_carrier_that_spent_it() {
     let mut a = Carrier::open(relay.addr).await;
     let token = a.hello(&[], &caps(false)).await.session;
     a.send(&connect(1, port)).await;
-    a.send(&data(1, &[b'x'; 2500])).await;
+    a.send(&data(1, &[b'x'; 4_000])).await;
     a.read_until(frame::DATA).await;
     a.lose().await;
 
     let mut b = Carrier::open(relay.addr).await;
     b.hello(&token, &caps(false)).await;
     b.send(&connect(3, port)).await;
-    b.send(&data(3, &[b'y'; 1000])).await;
+    b.send(&data(3, &[b'y'; 2_000])).await;
     let frames = b.read_until(frame::ERROR).await;
     let error = frames
         .iter()
