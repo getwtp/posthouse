@@ -1,11 +1,11 @@
-//! `posthouse-admission`: the two questions an operator asks a relay about one
+//! `admission`: the two questions an operator asks a relay about one
 //! ticket, answered on the wire.
 //!
 //! ```text
-//! posthouse-admission --url=wss://relay.example --ticket=v1.k1.…
+//! admission --url=wss://relay.example --ticket=v1.k1.…
 //! hello version=2 max_streams=8 carriers=1
 //!
-//! posthouse-admission --url=wss://relay.example --ticket=v1.k1.…
+//! admission --url=wss://relay.example --ticket=v1.k1.…
 //! error code=258 reason="account on this relay's deny list"
 //! ```
 //!
@@ -49,7 +49,7 @@ fn number(args: &[String], name: &str, fallback: u64) -> u64 {
 }
 
 fn die(message: &str) -> ! {
-    eprintln!("posthouse-admission: {message}");
+    eprintln!("admission: {message}");
     std::process::exit(2)
 }
 
@@ -65,7 +65,7 @@ fn stamp() -> String {
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("posthouse-admission --url=ws(s)://host:port [--ticket=TICKET] [--hold=SECONDS] [--every=SECONDS]");
+        println!("admission --url=ws(s)://host:port [--ticket=TICKET] [--hold=SECONDS] [--every=SECONDS]");
         return;
     }
     let url = flag(&args, "url").unwrap_or_else(|| die("--url=ws://host:port is required"));
@@ -81,7 +81,7 @@ async fn main() {
     let (mut ws, _) = tokio_tungstenite::connect_async(request)
         .await
         .unwrap_or_else(|err| {
-            eprintln!("posthouse-admission: connect {url}: {err}");
+            eprintln!("admission: connect {url}: {err}");
             std::process::exit(3)
         });
 
@@ -100,7 +100,7 @@ async fn main() {
 
     let answer = read(&mut ws, Duration::from_secs(10)).await;
     let Some(answer) = answer else {
-        eprintln!("posthouse-admission: no answer to the HELLO within 10 s");
+        eprintln!("admission: no answer to the HELLO within 10 s");
         std::process::exit(3);
     };
     let frames = decode(&answer).expect("decode the answer");
@@ -117,7 +117,7 @@ async fn main() {
         return;
     }
     let Some(greeting) = frames.iter().find(|f| f.kind == frame::HELLO) else {
-        eprintln!("posthouse-admission: the answer was neither HELLO nor ERROR");
+        eprintln!("admission: the answer was neither HELLO nor ERROR");
         std::process::exit(3);
     };
     let version = u16::from_le_bytes([greeting.payload[0], greeting.payload[1]]);
